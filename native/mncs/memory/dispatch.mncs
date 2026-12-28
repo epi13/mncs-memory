@@ -1,0 +1,103 @@
+mncs 0.19;
+module memory.dispatch;
+use mncs.std.application.v1 as app;
+use mncs.std.process.v1 as proc;
+use mncs.std.byte_writer.v1 as w;
+record PagedApplicationExit { stdout:[[byte; up_to 4096]; up_to 1024],stderr:[byte; up_to 1024],exit_code:i64 }
+record Options {
+    action:[byte; up_to 1024],root:[byte; up_to 1024],file:[byte; up_to 1024],entities:[byte; up_to 1024],subject:[byte; up_to 1024],topic:[byte; up_to 1024],version:[byte; up_to 1024],alias:[byte; up_to 1024],target:[byte; up_to 1024],pending:[byte; up_to 1024],ok:bool
+}
+fn bad(message:[byte; up_to 1024]) -> (result:PagedApplicationExit) {
+    return PagedApplicationExit { stdout:[],stderr:message,exit_code:2 };
+}
+fn parse(o:Options,arg:[byte; up_to 1024]) -> (result:Options) {
+    let v:Options = Options { ..o,pending:[] };
+    let p:[byte; up_to 1024] = o.pending;
+    if p == [45,45,115,116,97,116,101,45,100,105,114] { return Options { ..v,root:arg }; }
+    if p == [45,45,101,110,116,105,116,105,101,115] { return Options { ..v,entities:arg }; }
+    if p == [45,45,102,105,108,101] { return Options { ..v,file:arg }; }
+    if p == [45,45,115,117,98,106,101,99,116] { return Options { ..v,subject:arg }; }
+    if p == [45,45,116,111,112,105,99] { return Options { ..v,topic:arg }; }
+    if p == [45,45,112,114,111,99,101,115,115,111,114,45,118,101,114,115,105,111,110] { return Options { ..v,version:arg }; }
+    if p == [45,45,102,97,117,108,116,121,45,97,108,105,97,115] { return Options { ..v,alias:arg }; }
+    if p == [45,45,102,97,117,108,116,121,45,116,97,114,103,101,116] { return Options { ..v,target:arg }; }
+    if p.len > 0 { return Options { ..v,ok:false }; }
+    if arg == [105,110,103,101,115,116] || arg == [113,117,101,114,121] || arg == [118,101,114,105,102,121] || arg == [98,101,108,105,101,102] || arg == [114,101,112,108,97,121] {
+        return Options { ..o,action:arg,ok:o.ok && o.action.len == 0 };
+    }
+    return Options { ..o,pending:arg };
+}
+fn join(prefix:[byte; up_to 1024],value:[byte; up_to 1024]) -> (result:[byte; up_to 1024]) {
+    return w.finish(w.append(w.append(w.open(),prefix),value));
+}
+record InputPath { directory:[byte; up_to 1024],name:[byte; up_to 1024] }
+fn split(path:[byte; up_to 1024]) -> (result:InputPath) {
+    if path.len == 0 { return InputPath { directory:[46],name:[] }; }
+    iterate i over path carrying start:u64 = 0 {
+        next start = select(path[i] == 47 || path[i] == 92,i+1,start);
+    }
+    if start == 0 { return InputPath { directory:[46],name:path }; }
+    return InputPath { directory:path[0..start],name:path[start..path.len] };
+}
+fn ensure(root:[byte; up_to 1024]) -> (result:bool)
+    capability base
+    effect fs_list authorized_by base
+    effect fs_write authorized_by base
+{
+    let path:InputPath = split(root);
+    // Only a direct child of the working directory can be created here.
+    if path.name != root { return true; }
+    if root.len == 0 || root.len > 64 || root == [46] || root == [46,46] { return false; }
+    let count:u64 = fs_list_count();
+    iterate i up_to 1024 carrying found:bool = false {
+        if i < count {
+            if fs_entry_name_at(i) == root { return fs_entry_kind_at(i) == 1; }
+        }
+        next found = found;
+    }
+    let padding:[byte;64] = [0;64];
+    let name:[byte;64] = copy_span(padding,0,root,0,root.len);
+    let created:u64 = fs_mkdir(name[0..root.len]);
+    return created < 1024;
+}
+fn main(ctx:ApplicationContext) -> (result:PagedApplicationExit)
+    capability base
+    effect fs_list authorized_by base
+    effect fs_write authorized_by base
+    capability compiler
+    effect process_run authorized_by compiler
+{
+    if ctx.argv_count < 6 { return bad([101,120,112,101,99,116,101,100,32,77,101,109,111,114,121,32,99,111,109,109,97,110,100]); }
+    let seed:Options = Options { action:[],root:[115,116,97,116,101],file:[],entities:ctx.argv[4],subject:[],topic:[],version:[114,101,102,101,114,101,110,99,101,45,118,49],alias:[],target:[],pending:[],ok:true };
+    let args:[[byte; up_to 1024]; up_to 256] = ctx.argv[5..ctx.argv_count];
+    iterate j over args carrying o:Options = seed {
+        next o = parse(o,args[j]);
+    }
+    if !o.ok || o.pending.len > 0 || o.action.len == 0 || o.root.len > 1000 || o.file.len > 1000 || o.entities.len > 1000 { return bad([105,110,118,97,108,105,100,32,99,111,109,109,97,110,100,32,111,114,32,111,112,116,105,111,110]); }
+    if o.action != [118,101,114,105,102,121] && o.action != [98,101,108,105,101,102] && o.file.len == 0 { return bad([109,105,115,115,105,110,103,32,45,45,102,105,108,101]); }
+    if (o.alias.len == 0) != (o.target.len == 0) { return bad([102,97,117,108,116,32,105,110,106,101,99,116,105,111,110,32,114,101,113,117,105,114,101,115,32,98,111,116,104,32,97,108,105,97,115,32,97,110,100,32,116,97,114,103,101,116]); }
+    if !ensure(o.root) { return bad([105,110,118,97,108,105,100,32,115,116,97,116,101,32,100,105,114,101,99,116,111,114,121]); }
+    let path:InputPath = split(o.file);
+    let child:[[byte; up_to 1024]; up_to 256] = [[114,117,110,45,97,112,112],ctx.argv[1],[45,45,108,105,98,114,97,114,121],ctx.argv[2],[45,45,108,105,98,114,97,114,121],ctx.argv[3],
+        [45,45,103,114,97,110,116,45,102,115],join([106,111,117,114,110,97,108,61],o.root),[45,45,103,114,97,110,116,45,102,115],join([105,110,98,111,120,61],path.directory),
+        [45,45,103,114,97,110,116,45,114,101,97,100,45,112,97,103,101],join([97,108,105,97,115,101,115,61],o.entities),[45,45,103,114,97,110,116,45,115,116,114,117,99,116,117,114,101,100],[114,101,99,111,114,100,115],[45,45,115,116,101,112,45,98,117,100,103,101,116],[49,50,56,48,48,48,48,48,48],
+        [45,45],o.action,path.name,o.subject,o.topic,o.version,o.alias,o.target];
+    let request:ProcessRequest = ProcessRequest {
+        program:ctx.argv[0],current_dir:ctx.current_dir,argv:child,argv_count:child.len,
+        environment:[],environment_count:0,resources:ProcessResourceEnvelope {
+            memory_high_bytes:0,memory_max_bytes:0,swap_max_bytes:0,has_swap_max:false,process_max:0 },
+        stdin:[],stdin_chunks:[],stdin_chunk_count:0,stdout_limit:4194304,stderr_limit:4096,deadline_ms:180000
+    };
+    let r:ProcessCapture = process_run(request);
+    if !r.has_exit_code || r.timed_out || r.stderr_truncated || r.stdout_truncated { return bad([105,110,99,111,109,112,108,101,116,101,32,77,101,109,111,114,121,32,112,114,111,99,101,115,115]); }
+    if r.exit_code != 0 {
+        if r.stderr.len == 0 { return bad([77,101,109,111,114,121,32,99,111,109,109,97,110,100,32,114,101,102,117,115,101,100]); }
+        let page:[byte; up_to 4096] = r.stderr[0];
+        let n:u64 = select(page.len < 1024,page.len,1024);
+        let blank:[byte;1024] = [0;1024];
+        let err:[byte;1024] = copy_span(blank,0,page,0,n);
+        return bad(err[0..n]);
+    }
+    if r.stdout.len == 0 { return bad([109,105,115,115,105,110,103,32,99,111,109,109,97,110,100,32,114,101,115,117,108,116]); }
+    return PagedApplicationExit { stdout:r.stdout,stderr:[],exit_code:0 };
+}

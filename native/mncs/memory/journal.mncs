@@ -1,0 +1,166 @@
+mncs 0.19;
+module memory.journal;
+use mncs.test.identity_pages as ids;
+use memory.core as core;
+fn find(name:[byte; up_to 64]) -> (result:u64)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+{
+    let n:u64 = fs_list_count();
+    iterate i up_to 1024 carrying visited:u64 = 0 {
+        if i >= n { return 1024; }
+        if fs_entry_name_at(i) == name { return i; }
+        next visited = visited+1;
+    }
+    return 1024;
+}
+fn read_page(index:u64,offset:u64,length:u64) -> (result:[byte; up_to 4096])
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+{
+    iterate j up_to 64 carrying data:[byte;4096] = [0;4096] {
+        let start:u64 = j*64;
+        if start >= length { return data[0..length]; }
+        let n:u64 = select(length-start < 64,length-start,64);
+        let chunk:[byte; up_to 64] = fs_read_bytes_at(index,offset+start,n);
+        if chunk.len != n { return []; }
+        next data = copy_span(data,start,chunk,0,n);
+    }
+    return data[0..length];
+}
+fn read(name:[byte; up_to 64]) -> (result:[[byte; up_to 4096]; up_to 1024])
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+{
+    let index:u64 = find(name);
+    if index == 1024 { return []; }
+    if fs_entry_kind_at(index) != 0 { return []; }
+    let size:u64 = fs_entry_size_at(index);
+    if size == 0 || size > 1048576 { return []; }
+    iterate i up_to 256 carrying stream:ids.Stream = ids.empty() {
+        let start:u64 = i*4096;
+        if start >= size { return stream.parts[0..stream.count]; }
+        let n:u64 = select(size-start < 4096,size-start,4096);
+        let page:[byte; up_to 4096] = read_page(index,start,n);
+        if page.len != n { return []; }
+        next stream = ids.put(stream,page);
+    }
+    return stream.parts[0..stream.count];
+}
+
+fn append_page(index:u64,p:[byte; up_to 4096]) -> (result:bool)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+{
+    iterate j up_to 64 carrying total:u64 = 0 {
+        let start:u64 = j*64;
+        if start >= p.len { return total == p.len; }
+        let n:u64 = select(p.len-start < 64,p.len-start,64);
+        let pad:[byte;64] = [0;64];
+        let bytes:[byte;64] = copy_span(pad,0,p,start,n);
+        let count:u64 = fs_append_bytes_at(index,bytes[0..n]);
+        if count != n { return false; }
+        next total = total+count;
+    }
+    return total == p.len;
+}
+fn open_file(name:[byte; up_to 64]) -> (result:u64)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+{
+    let i:u64 = find(name);
+    if i != 1024 { return i; }
+    let empty:[byte; up_to 64] = [];
+    return fs_create_file(name,empty);
+}
+fn append(name:[byte; up_to 64],pages:[[byte; up_to 4096]; up_to 1024]) -> (result:bool)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+{
+    if pages.len == 0 { return false; }
+    let i:u64 = open_file(name);
+    if i >= 1024 { return false; }
+    if fs_entry_kind_at(i) != 0 || fs_entry_name_at(i) != name { return false; }
+    let size:u64 = fs_entry_size_at(i);
+    iterate j over pages carrying length:u64 = 0 {
+        next length = length+pages[j].len;
+    }
+    if size+length > 1048576 { return false; }
+    iterate k over pages carrying ok:bool = true {
+        if !append_page(i,pages[k]) { return false; }
+        next ok = ok;
+    }
+    return fs_sync_at(i) == 1;
+}
+// Convert a fully terminated journal into an array for typed decoding.
+// Each nonblank physical line must be exactly one object.
+record Scan { stream:ids.Stream, start:u64, count:u64, inside:bool, last:byte, ok:bool }
+fn scan_page(prev:Scan,p:[byte; up_to 4096]) -> (result:Scan) {
+    let seed:Scan = Scan { ..prev,start:0 };
+    iterate i over p carrying s:Scan = seed {
+        next s = scan_byte(s,p,i);
+    }
+    if s.start == p.len { return s; }
+    return Scan { ..s,stream:ids.put(s.stream,p[s.start..p.len]) };
+}
+fn scan_byte(s:Scan,p:[byte; up_to 4096],i:u64) -> (result:Scan) {
+    let b:byte = p[i];
+    if b == 10 {
+        if !s.inside { return Scan { ..s,start:i+1 }; }
+        return Scan { ..s,stream:ids.put(s.stream,p[s.start..i]),start:i+1,count:s.count+1,
+            inside:false,ok:s.ok && s.last == 125 };
+    }
+    if b == 32 || b == 13 || b == 9 { return s; }
+    if !s.inside {
+        let out:ids.Stream = select(s.count > 0,ids.put(s.stream,[44]),s.stream);
+        return Scan { ..s,stream:out,start:i,inside:true,last:b,ok:s.ok && b == 123 };
+    }
+    return Scan { ..s,last:b };
+}
+fn records_for(name:[byte; up_to 64]) -> (result:[[byte; up_to 4096]; up_to 1024])
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+{
+    let i:u64 = find(name);
+    if i == 1024 { return [[91,93]]; }
+    if fs_entry_kind_at(i) != 0 { return []; }
+    if fs_entry_size_at(i) == 0 { return [[91,93]]; }
+    let pages:[[byte; up_to 4096]; up_to 1024] = read(name);
+    if pages.len == 0 { return []; }
+    let seed:Scan = Scan { stream:ids.put(ids.empty(),[91]),start:0,count:0,inside:false,last:0,ok:true };
+    iterate j over pages carrying s:Scan = seed {
+        next s = scan_page(s,pages[j]);
+    }
+    let doc:ids.Stream = ids.put(s.stream,[93]);
+    if !s.ok || s.inside || !doc.complete { return []; }
+    return doc.parts[0..doc.count];
+}
+fn claims() -> (result:core.Book)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let pages:[[byte; up_to 4096]; up_to 1024] = records_for([99,108,97,105,109,115,46,106,115,111,110,108]);
+    let seed:core.Book = core.empty();
+    if pages.len == 0 { return core.Book { ..seed,ok:false }; }
+    let rows:[core.Claim; up_to 256] = structured_decode(pages,[]);
+    iterate i over rows carrying book:core.Book = seed {
+        next book = core.insert(book,rows[i]);
+    }
+    return book;
+}

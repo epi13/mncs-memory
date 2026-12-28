@@ -1,0 +1,3 @@
+bin/mncs-memory text eol=lf
+*.mncs text eol=lf
+*.json text eol=lf

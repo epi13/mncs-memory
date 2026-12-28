@@ -1,0 +1,222 @@
+mncs 0.19;
+module memory.core;
+use mncs.memory.lifecycle.v1 as life;
+use mncs.std.byte_writer.v1 as w;
+use mncs.test.identity_pages as ids;
+
+record Entity { identity:[byte; up_to 256], canonical_name:[byte; up_to 256], aliases:[[byte; up_to 256]; up_to 32] }
+record Observation {
+    id:[byte; up_to 256], kind:[byte; up_to 256], subject_alias:[byte; up_to 256], topic:[byte; up_to 256], value:[byte; up_to 256], text:[byte; up_to 1024], evidence:[byte; up_to 256],
+    observed_at:i64, explicit_change:bool, refinement:bool, source:[byte; up_to 256]
+}
+record Request {
+    intent:[byte; up_to 256], subject:[byte; up_to 256], topic:[byte; up_to 256], goal:[byte; up_to 256], as_of:i64, freshness_required:i64,
+    max_units:i64, minimum_confidence:i64, required_topics:[[byte; up_to 256]; up_to 16],
+    forbidden_topics:[[byte; up_to 256]; up_to 16], max_supporting_claims:i64,
+    include_provenance:bool, provenance_requested:bool, include_conflicts:bool, include_uncertainty:bool
+}
+record Scenario { id:[byte; up_to 256], request:Request, expected_status:[byte; up_to 256], expected_topics:[[byte; up_to 256]; up_to 16], expected_values:[[byte; up_to 256]; up_to 16], note:[byte; up_to 256] }
+record Corpus { name:[byte; up_to 256], entities:[Entity; up_to 64], observations:[Observation; up_to 64], queries:[Scenario; up_to 32] }
+record Processor { role:[byte; up_to 256], identity:[byte; up_to 256], version:[byte; up_to 256] }
+record Settings { processor:Processor, faulty_alias:[byte; up_to 256], faulty_target:[byte; up_to 256] }
+record Link { kind:[byte; up_to 256], target:[byte; up_to 256] }
+record Times { observed_at:i64, valid_from:i64, claim_version:i64 }
+record Claim {
+    identity:[byte; up_to 256], observation_id:[byte; up_to 256], entity_id:[byte; up_to 256], disposition:[byte; up_to 256], state:i64, evidence:[byte; up_to 256],
+    confidence:i64, subject:[byte; up_to 256], topic:[byte; up_to 256], value:[byte; up_to 256], source_observation_id:[byte; up_to 256],
+    claim_version:i64, derived_from:[[byte; up_to 256]; up_to 1], processor:Processor,
+    relationships:[Link; up_to 64], timestamps:Times
+}
+record Book { rows:[Claim;64], count:u64, version:i64, ok:bool }
+record Step { book:Book, claim_id:[byte; up_to 256], disposition:[byte; up_to 256], confidence:i64, reason:[byte; up_to 256], relation:i64, subject:[byte; up_to 256], calls:u64 }
+
+fn settings(version:[byte; up_to 256], alias:[byte; up_to 256], target:[byte; up_to 256]) -> (result:Settings) {
+    let p:Processor = Processor { role:[100,101,116,101,114,109,105,110,105,115,116,105,99,45,115,112,101,99,105,97,108,105,115,116,115],identity:[109,110,99,115,45,109,101,109,111,114,121,46,100,101,116,101,114,109,105,110,105,115,116,105,99,46,114,101,102,101,114,101,110,99,101],version:version };
+    return Settings { processor:p,faulty_alias:alias,faulty_target:target };
+}
+fn normal() -> (result:Settings) { return settings([114,101,102,101,114,101,110,99,101,45,118,49],[],[]); }
+fn blank() -> (result:Claim) {
+    let p:Settings = normal();
+    return Claim { identity:[],observation_id:[],entity_id:[],disposition:[],state:7,evidence:[],confidence:0,
+        subject:[],topic:[],value:[],source_observation_id:[],claim_version:0,derived_from:[],processor:p.processor,
+        relationships:[],timestamps:Times { observed_at:0,valid_from:0,claim_version:0 } };
+}
+fn empty() -> (result:Book) { return Book { rows:[blank();64],count:0,version:0,ok:true }; }
+fn insert(b:Book,claim:Claim) -> (result:Book) {
+    if !b.ok || claim.claim_version <= b.version || claim.claim_version >= 9223372036854775700 ||
+       claim.identity.len == 0 || claim.state < 0 || claim.state > 7 || claim.confidence < 0 || claim.confidence > 100 ||
+       claim.subject != claim.entity_id || claim.timestamps.valid_from < 0 { return Book { ..b,ok:false }; }
+    iterate i up_to 64 carrying slot:u64 = b.count {
+        next slot = select(i < b.count && b.rows[i].identity == claim.identity,i,slot);
+    }
+    if slot >= 64 { return Book { ..b,ok:false }; }
+    return Book { rows:replace(b.rows,slot,claim),count:b.count+select(slot == b.count,1,0),version:claim.claim_version,ok:true };
+}
+fn transition(b:Book,i:u64,state:i64) -> (result:Book) {
+    let prev:Claim = b.rows[i];
+    return Book { ..b,rows:replace(b.rows,i,Claim { ..prev,state:state,claim_version:b.version+1 }),version:b.version+1 };
+}
+fn normalize(s:[byte; up_to 1024],underscore:bool) -> (result:[byte; up_to 1024]) {
+    iterate i over s carrying out:ByteWriter = w.open() {
+        next out = token_byte(out,s[i],underscore);
+    }
+    if out.len == 0 { return []; }
+    if out.bytes[out.len-1] == 32 { return out.bytes[0..out.len-1]; }
+    return w.finish(out);
+}
+fn token_byte(out:ByteWriter,b:byte,underscore:bool) -> (result:ByteWriter) {
+    if b >= 65 && b <= 90 { return w.put(out,b | 32); }
+    if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (underscore && b == 95) { return w.put(out,b); }
+    if out.len == 0 { return out; }
+    if out.bytes[out.len-1] == 32 { return out; }
+    return w.put(out,32);
+}
+fn has(items:[[byte; up_to 256]; up_to 64],key:[byte; up_to 256]) -> (result:bool) {
+    iterate i over items carrying found:bool = false { next found = found || items[i] == key; }
+    return found;
+}
+fn match_alias(e:Entity,key:[byte; up_to 1024]) -> (result:bool) {
+    if normalize(e.canonical_name,true) == key { return true; }
+    iterate i over e.aliases carrying hit:bool = false {
+        next hit = hit || normalize(e.aliases[i],true) == key;
+    }
+    return hit;
+}
+fn resolve(entities:[Entity; up_to 64],alias:[byte; up_to 256],config:Settings) -> (result:[byte; up_to 256]) {
+    let key:[byte; up_to 1024] = normalize(alias,true);
+    if key.len == 0 { return []; }
+    let faulty:bool = config.faulty_alias.len > 0 && key == normalize(config.faulty_alias,true);
+    let none:[byte; up_to 256] = [];
+    iterate i over entities carrying chosen:[byte; up_to 256] = none {
+        let e:Entity = entities[i];
+        let hit:bool = select(faulty,e.identity == config.faulty_target,match_alias(e,key));
+        if hit && chosen.len > 0 && chosen != e.identity { return []; }
+        next chosen = select(hit,e.identity,chosen);
+    }
+    return chosen;
+}
+fn evidence(s:[byte; up_to 256]) -> (result:i64) {
+    if s == [68,73,82,69,67,84] { return 0; }
+    if s == [83,85,80,80,79,82,84,69,68] { return 1; }
+    if s == [87,69,65,75] { return 2; }
+    if s == [77,73,83,83,73,78,71] { return 3; }
+    return -1;
+}
+fn valid(o:Observation) -> (result:bool) {
+    let k:[byte; up_to 1024] = normalize(o.kind,true);
+    return (k == [102,97,99,116] || k == [112,114,101,102,101,114,101,110,99,101] || k == [100,101,99,105,115,105,111,110] || k == [101,118,101,110,116] || k == [110,111,105,115,101]) &&
+        o.observed_at >= 0 && o.id.len > 0 && o.id.len <= 240 && evidence(o.evidence) >= 0;
+}
+fn disp(n:i64) -> (result:[byte; up_to 256]) {
+    if n == 0 { return [78,101,119]; }
+    if n == 1 { return [68,117,112,108,105,99,97,116,101]; }
+    if n == 2 { return [82,101,102,105,110,101,109,101,110,116]; }
+    if n == 3 { return [67,111,110,116,114,97,100,105,99,116,105,111,110]; }
+    if n == 4 { return [83,117,112,101,114,115,101,115,115,105,111,110]; }
+    return [85,110,107,110,111,119,110];
+}
+fn link_kind(n:i64) -> (result:[byte; up_to 256]) {
+    if n == 1 { return [83,97,109,101]; }
+    if n == 2 { return [82,101,102,105,110,101,115]; }
+    if n == 3 { return [67,111,110,116,114,97,100,105,99,116,115]; }
+    if n == 4 { return [83,117,112,101,114,115,101,100,101,115]; }
+    return [78,101,119];
+}
+fn live(c:Claim,subject:[byte; up_to 256]) -> (result:bool) {
+    return c.subject == subject && c.state != 7 && c.state != 2 && c.state != 1 && c.state != 5;
+}
+fn relation(b:Book,o:Observation,subject:[byte; up_to 256]) -> (result:i64) {
+    iterate i up_to 64 carrying seen:bool = false {
+        let c:Claim = b.rows[i];
+        let hit:bool = i < b.count && live(c,subject) && c.topic == o.topic;
+        if hit && c.value == o.value { return 1; }
+        next seen = seen || hit;
+    }
+    if !seen { return 0; }
+    if o.refinement { return 2; }
+    if o.explicit_change { return 4; }
+    return 3;
+}
+fn join(a:[byte; up_to 256],b:[byte; up_to 256]) -> (result:[byte; up_to 256]) {
+    let out:ByteWriter = w.append(w.append(w.open(),a),b);
+    if out.len > 256 { return []; }
+    return out.bytes[0..out.len];
+}
+record Canonical { data:[[byte; up_to 4096]; up_to 1024] }
+fn json(pages:[[byte; up_to 4096]; up_to 1024]) -> (result:[[byte; up_to 4096]; up_to 1024])
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let all:ids.Stream = ids.put(ids.append(ids.put(ids.empty(),[123,34,100,97,116,97,34,58]),pages),[125]);
+    let doc:Canonical = structured_decode_project(all.parts[0..all.count],[],[123,34,100,97,116,97,34,58,123,34,97,115,99,105,105,95,106,115,111,110,95,112,97,103,101,115,34,58,116,114,117,101,125,125]);
+    return doc.data;
+}
+fn quoted(s:[byte; up_to 256]) -> (result:[byte; up_to 4096])
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let pages:[[byte; up_to 4096]; up_to 1024] = structured_encode(s);
+    let clean:[[byte; up_to 4096]; up_to 1024] = json(pages);
+    return clean[0];
+}
+fn claim_id(obs:[byte; up_to 256],subject:[byte; up_to 256],disposition:[byte; up_to 256],version:[byte; up_to 256]) -> (result:[byte; up_to 256])
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    // This order is part of the original claim identity.
+    let bytes:[[byte; up_to 4096]; up_to 1024] = [[91],quoted(obs),[44],quoted(subject),[44],quoted(disposition),
+        [44,123,34,114,111,108,101,34,58,34,100,101,116,101,114,109,105,110,105,115,116,105,99,45,115,112,101,99,105,97,108,105,115,116,115,34,44,34,105,100,101,110,116,105,116,121,34,58,34,109,110,99,115,45,109,101,109,111,114,121,46,100,101,116,101,114,109,105,110,105,115,116,105,99,46,114,101,102,101,114,101,110,99,101,34,44,34,118,101,114,115,105,111,110,34,58],quoted(version),[125,93]];
+    return join([99,108,97,105,109,58],ids.hex(sha256_pages(bytes)));
+}
+record Updates { book:Book, links:[Link;64], count:u64 }
+fn update(u:Updates,i:u64,subject:[byte; up_to 256],o:Observation,d:i64) -> (result:Updates) {
+    if i >= u.book.count { return u; }
+    let c:Claim = u.book.rows[i];
+    if !live(c,subject) || !life.related_match(d,c.topic == o.topic,c.value == o.value) { return u; }
+    let item:Link = Link { kind:link_kind(d),target:c.identity };
+    let next_links:Updates = Updates { ..u,links:replace(u.links,u.count,item),count:u.count+1 };
+    if d != 2 && d != 4 { return next_links; }
+    return Updates { ..next_links,book:transition(u.book,i,life.transition_prior(c.state,d)) };
+}
+fn ingest(b:Book,o:Observation,entities:[Entity; up_to 64],config:Settings) -> (result:Step)
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let skip:Step = Step { book:b,claim_id:[],disposition:[85,110,107,110,111,119,110],confidence:0,reason:[],relation:-1,subject:[],calls:1 };
+    if !valid(o) { return Step { ..skip,book:Book { ..b,ok:false } }; }
+    iterate i over o.text carrying content:bool = false { next content = content || o.text[i] > 32; }
+    if !life.worthy(normalize(o.kind,true) == [110,111,105,115,101],!content) { return skip; }
+    let subject:[byte; up_to 256] = resolve(entities,o.subject_alias,config);
+    if subject.len == 0 { return Step { ..skip,reason:[101,110,116,105,116,121,45,114,101,115,111,108,118,101,114],calls:2 }; }
+    let rel:i64 = relation(b,o,subject);
+    let ev:i64 = evidence(o.evidence);
+    let d:i64 = life.decide_ingestion(rel,ev);
+    let rel_scores:[i64;5] = [100,100,92,90,95];
+    let ev_scores:[i64;4] = [100,85,55,0];
+    let a:i64 = rel_scores[rel as u64];
+    let z:i64 = ev_scores[ev as u64];
+    let conf:i64 = select(a < z,a,z);
+    let reason:[byte; up_to 256] = [105,110,103,101,115,116,105,111,110,45,112,111,108,105,99,121];
+    let result_step:Step = Step { ..skip,subject:subject,confidence:conf,calls:3,relation:rel,reason:select(conf < 85 || d == 5,reason,skip.reason) };
+    if d == 5 { return result_step; }
+    let empty_link:Link = Link { kind:[],target:[] };
+    iterate j up_to 64 carrying u:Updates = Updates { book:b, links:[empty_link;64],count:0 } {
+        next u = update(u,j,subject,o,d);
+    }
+    let obs:[byte; up_to 256] = join([111,98,115,101,114,118,97,116,105,111,110,58],o.id);
+    let id:[byte; up_to 256] = claim_id(obs,subject,disp(d),config.processor.version);
+    let seq:i64 = u.book.version+1;
+    let c:Claim = Claim { identity:id,observation_id:obs,entity_id:subject,disposition:disp(d),state:life.state_for(d),
+        evidence:o.evidence,confidence:conf,subject:subject,topic:o.topic,value:o.value,source_observation_id:obs,
+        claim_version:seq,derived_from:[obs],processor:config.processor,relationships:u.links[0..u.count],
+        timestamps:Times { observed_at:o.observed_at,valid_from:o.observed_at,claim_version:seq } };
+    return Step { ..result_step,book:insert(u.book,c),claim_id:id,disposition:c.disposition };
+}

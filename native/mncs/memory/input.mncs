@@ -1,0 +1,98 @@
+mncs 0.19;
+module memory.input;
+use mncs.test.identity_pages as ids;
+use memory.core as core;
+fn find(name:[byte; up_to 64]) -> (result:u64)
+    capability inbox
+    effect fs_read authorized_by inbox
+    effect fs_list authorized_by inbox
+{
+    let n:u64 = fs_list_count();
+    iterate i up_to 1024 carrying visited:u64 = 0 {
+        if i >= n { return 1024; }
+        if fs_entry_name_at(i) == name { return i; }
+        next visited = visited+1;
+    }
+    return 1024;
+}
+fn read_page(index:u64,offset:u64,length:u64) -> (result:[byte; up_to 4096])
+    capability inbox
+    effect fs_read authorized_by inbox
+    effect fs_list authorized_by inbox
+{
+    iterate j up_to 64 carrying data:[byte;4096] = [0;4096] {
+        let start:u64 = j*64;
+        if start >= length { return data[0..length]; }
+        let n:u64 = select(length-start < 64,length-start,64);
+        let chunk:[byte; up_to 64] = fs_read_bytes_at(index,offset+start,n);
+        if chunk.len != n { return []; }
+        next data = copy_span(data,start,chunk,0,n);
+    }
+    return data[0..length];
+}
+fn read(name:[byte; up_to 64]) -> (result:[[byte; up_to 4096]; up_to 1024])
+    capability inbox
+    effect fs_read authorized_by inbox
+    effect fs_list authorized_by inbox
+{
+    let index:u64 = find(name);
+    if index == 1024 { return []; }
+    if fs_entry_kind_at(index) != 0 { return []; }
+    let size:u64 = fs_entry_size_at(index);
+    if size == 0 || size > 1048576 { return []; }
+    iterate i up_to 256 carrying stream:ids.Stream = ids.empty() {
+        let start:u64 = i*4096;
+        if start >= size { return stream.parts[0..stream.count]; }
+        let n:u64 = select(size-start < 4096,size-start,4096);
+        let page:[byte; up_to 4096] = read_page(index,start,n);
+        if page.len != n { return []; }
+        next stream = ids.put(stream,page);
+    }
+    return stream.parts[0..stream.count];
+}
+
+fn entities() -> (result:[core.Entity; up_to 64])
+    capability aliases
+    effect host_read authorized_by aliases
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let data:[byte; up_to 4096] = host_read();
+    let pages:[[byte; up_to 4096]; up_to 1024] = [[123,34,101,110,116,105,116,105,101,115,34,58],data,[125]];
+    let values:[core.Entity; up_to 64] = structured_decode_project(pages,[47,101,110,116,105,116,105,101,115],[123,125]);
+    return values;
+}
+fn observations(raw:[[byte; up_to 4096]; up_to 1024]) -> (result:[core.Observation; up_to 64])
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if raw.len == 0 { return []; }
+    let first:[byte; up_to 4096] = raw[0];
+    iterate i over first carrying start:u64 = first.len {
+        next start = select(start == first.len && first[i] > 32,i,start);
+    }
+    if start == first.len { return []; }
+    let single:bool = first[start] == 123;
+    let open:[byte; up_to 4096] = [123,34,114,111,119,115,34,58,91];
+    let many:[byte; up_to 4096] = [123,34,114,111,119,115,34,58];
+    let close:[byte; up_to 4096] = [93,125];
+    let end:[byte; up_to 4096] = [125];
+    let all:ids.Stream = ids.put(ids.append(ids.put(ids.empty(),select(single,open,many)),raw),select(single,close,end));
+    let batch:Batch = structured_decode_project(all.parts[0..all.count],[],[123,34,114,111,119,115,46,42,46,101,120,112,108,105,99,105,116,95,99,104,97,110,103,101,34,58,102,97,108,115,101,44,34,114,111,119,115,46,42,46,114,101,102,105,110,101,109,101,110,116,34,58,102,97,108,115,101,44,34,114,111,119,115,46,42,46,115,111,117,114,99,101,34,58,91,93,44,34,114,111,119,115,46,42,46,111,98,115,101,114,118,101,100,95,97,116,34,58,48,44,34,114,111,119,115,46,42,46,101,118,105,100,101,110,99,101,34,58,123,34,105,102,95,109,105,115,115,105,110,103,34,58,91,93,125,125]);
+    return batch.rows;
+}
+record Batch { rows:[core.Observation; up_to 64] }
+fn request(raw:[[byte; up_to 4096]; up_to 1024]) -> (result:core.Request)
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let q:core.Request = structured_decode_project(raw,[],[123,34,115,117,98,106,101,99,116,34,58,91,93,44,34,116,111,112,105,99,34,58,91,93,44,34,103,111,97,108,34,58,91,93,44,34,97,115,95,111,102,34,58,48,44,34,102,114,101,115,104,110,101,115,115,95,114,101,113,117,105,114,101,100,34,58,48,44,34,109,97,120,95,117,110,105,116,115,34,58,55,48,48,44,34,109,105,110,105,109,117,109,95,99,111,110,102,105,100,101,110,99,101,34,58,56,53,44,34,114,101,113,117,105,114,101,100,95,116,111,112,105,99,115,34,58,91,93,44,34,102,111,114,98,105,100,100,101,110,95,116,111,112,105,99,115,34,58,91,93,44,34,109,97,120,95,115,117,112,112,111,114,116,105,110,103,95,99,108,97,105,109,115,34,58,52,44,34,105,110,99,108,117,100,101,95,112,114,111,118,101,110,97,110,99,101,34,58,102,97,108,115,101,44,34,112,114,111,118,101,110,97,110,99,101,95,114,101,113,117,101,115,116,101,100,34,58,102,97,108,115,101,44,34,105,110,99,108,117,100,101,95,99,111,110,102,108,105,99,116,115,34,58,102,97,108,115,101,44,34,105,110,99,108,117,100,101,95,117,110,99,101,114,116,97,105,110,116,121,34,58,102,97,108,115,101,125]);
+    return q;
+}

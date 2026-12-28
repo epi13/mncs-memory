@@ -1,0 +1,181 @@
+mncs 0.19;
+module memory.audit;
+use memory.core as core;
+use memory.answer as qa;
+use memory.journal as log;
+use mncs.memory.capsule.v1 as policy;
+use mncs.test.identity_pages as ids;
+use mncs.std.byte_writer.v1 as w;
+
+record Outcome { decision:[byte; up_to 256],confidence:i64,evidence:[byte; up_to 256],rationale:[byte; up_to 256],input_units:i64,output_units:i64 }
+record Call { role:[byte; up_to 256],provider:[byte; up_to 256],input_digest:[byte; up_to 256],outcome:Outcome }
+record EscalationRecord { identity:[byte; up_to 256], requested_by:[byte; up_to 256], outcome:Outcome, exposed_context:[[byte; up_to 256]; up_to 64], resolved:bool,layer:qa.Escalation }
+record Ingestion { observation_id:[byte; up_to 256], disposition:[byte; up_to 256], claim_id:[byte; up_to 256], escalation:[byte; up_to 256], invocations:[Call; up_to 3] }
+record Stored { id:[byte; up_to 256],kind:[byte; up_to 256],subject_alias:[byte; up_to 256],topic:[byte; up_to 256],value:[byte; up_to 256],text:[byte; up_to 1024],evidence:[byte; up_to 256],
+    observed_at:i64,valid_from:i64,explicit_change:bool,refinement:bool,source:[byte; up_to 256],identity:[byte; up_to 256],digest:[byte; up_to 256] }
+fn boolean(v:bool) -> (result:[byte; up_to 4096]) { if v { return [116,114,117,101]; } return [102,97,108,115,101]; }
+fn record_for(o:core.Observation) -> (result:Stored)
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let text:[[byte; up_to 4096]; up_to 1024] = structured_encode(o.text);
+    let clean:[[byte; up_to 4096]; up_to 1024] = core.json(text);
+    let timestamp:[byte; up_to 1024] = w.finish(w.put_i64(w.open(),o.observed_at));
+    let base:[[byte; up_to 4096]; up_to 1024] = [[123,34,105,100,34,58],core.quoted(o.id),[44,34,107,105,110,100,34,58],core.quoted(o.kind),[44,34,115,117,98,106,101,99,116,95,97,108,105,97,115,34,58],core.quoted(o.subject_alias),
+        [44,34,116,111,112,105,99,34,58],core.quoted(o.topic),[44,34,118,97,108,117,101,34,58],core.quoted(o.value),[44,34,116,101,120,116,34,58]];
+    let tail:[[byte; up_to 4096]; up_to 1024] = [[44,34,101,118,105,100,101,110,99,101,34,58],core.quoted(o.evidence),[44,34,111,98,115,101,114,118,101,100,95,97,116,34,58],timestamp,[44,34,118,97,108,105,100,95,102,114,111,109,34,58],timestamp,
+        [44,34,101,120,112,108,105,99,105,116,95,99,104,97,110,103,101,34,58],boolean(o.explicit_change),[44,34,114,101,102,105,110,101,109,101,110,116,34,58],boolean(o.refinement),[44,34,115,111,117,114,99,101,34,58],core.quoted(o.source),[125]];
+    let stream:ids.Stream = ids.append(ids.append(ids.append(ids.empty(),base),clean),tail);
+    return Stored { id:o.id,kind:o.kind,subject_alias:o.subject_alias,topic:o.topic,value:o.value,text:o.text,evidence:o.evidence,
+        observed_at:o.observed_at,valid_from:o.observed_at,explicit_change:o.explicit_change,refinement:o.refinement,source:o.source,
+        identity:core.join([111,98,115,101,114,118,97,116,105,111,110,58],o.id),digest:ids.hex(sha256_pages(stream.parts[0..stream.count])) };
+}
+fn outcome(decision:[byte; up_to 256],confidence:i64,rationale:[byte; up_to 256]) -> (result:Outcome) {
+    let pass:[byte; up_to 256] = [80,65,83,83];
+    let unknown:[byte; up_to 256] = [85,78,75,78,79,87,78];
+    return Outcome { decision:decision,confidence:confidence,evidence:select(decision == unknown,unknown,pass),rationale:rationale,input_units:0,output_units:0 };
+}
+fn relation(n:i64) -> (result:Outcome) {
+    if n == 0 { return outcome([85,78,82,69,76,65,84,69,68],100,[110,111,32,115,97,109,101,45,116,111,112,105,99,32,99,108,97,105,109]); }
+    if n == 1 { return outcome([83,65,77,69],100,[118,97,108,117,101,32,109,97,116,99,104,101,115,32,97,110,32,101,120,105,115,116,105,110,103,32,99,108,97,105,109]); }
+    if n == 2 { return outcome([82,69,70,73,78,69,83],92,[111,98,115,101,114,118,97,116,105,111,110,32,101,120,112,108,105,99,105,116,108,121,32,114,101,102,105,110,101,115,32,112,114,105,111,114,32,115,99,111,112,101]); }
+    if n == 3 { return outcome([67,79,78,84,82,65,68,73,67,84,83],90,[115,97,109,101,32,115,117,98,106,101,99,116,47,116,111,112,105,99,32,104,97,115,32,97,32,100,105,102,102,101,114,101,110,116,32,118,97,108,117,101]); }
+    return outcome([83,85,80,69,82,83,69,68,69,83],95,[111,98,115,101,114,118,97,116,105,111,110,32,101,120,112,108,105,99,105,116,108,121,32,114,101,99,111,114,100,115,32,97,32,99,104,97,110,103,101]);
+}
+fn layer(code:i64) -> (result:qa.Escalation) {
+    if code == 0 { return qa.no_escalation(); }
+    if code == 1 { return qa.Escalation { kind:[115,112,101,99,105,97,108,105,115,116],reason:[85,78,75,78,79,87,78,59,32,115,116,114,111,110,103,101,114,32,115,112,101,99,105,97,108,105,115,116,32,117,110,97,118,97,105,108,97,98,108,101] }; }
+    if code == 2 { return qa.Escalation { kind:[103,101,110,101,114,97,108,45,114,101,97,115,111,110,101,114],reason:[85,78,75,78,79,87,78,59,32,99,97,108,108,101,114,32,109,117,115,116,32,100,101,99,105,100,101,32,119,104,101,116,104,101,114,32,116,111,32,101,115,99,97,108,97,116,101] }; }
+    return qa.Escalation { kind:[117,110,107,110,111,119,110],reason:[85,78,75,78,79,87,78,59,32,101,115,99,97,108,97,116,105,111,110,32,97,117,116,104,111,114,105,116,121,32,101,120,104,97,117,115,116,101,100] };
+}
+fn escalate(role:[byte; up_to 256],decision:Outcome,exposed:[[byte; up_to 256]; up_to 64],from_layer:i64,confidence:i64) -> (result:[byte; up_to 256])
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let raw:[[byte; up_to 4096]; up_to 1024] = structured_encode(decision);
+    let links:[[byte; up_to 4096]; up_to 1024] = structured_encode(exposed);
+    let material:ids.Stream = ids.put(ids.append(ids.put(ids.append(ids.put(ids.put(ids.put(ids.empty(),[91]),core.quoted(role)),[44]),core.json(raw)),[44]),core.json(links)),[93]);
+    let id:[byte; up_to 256] = core.join([101,115,99,97,108,97,116,105,111,110,58],ids.hex(sha256_pages(material.parts[0..material.count])));
+    let record_value:EscalationRecord = EscalationRecord { identity:id,requested_by:role,outcome:decision,exposed_context:exposed,
+        resolved:false,layer:layer(policy.decide_escalation(from_layer,confidence)) };
+    let data:[[byte; up_to 4096]; up_to 1024] = structured_encode(record_value);
+    if !log.append([101,115,99,97,108,97,116,105,111,110,115,46,106,115,111,110,108],data) { return []; }
+    return id;
+}
+fn invocation(role:[byte; up_to 256],key:[byte; up_to 256],decision:Outcome) -> (result:Call) {
+    return Call { role:role,provider:[100,101,116,101,114,109,105,110,105,115,116,105,99],input_digest:key,outcome:decision };
+}
+fn write_call(c:Call) -> (result:bool)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let data:[[byte; up_to 4096]; up_to 1024] = structured_encode(c);
+    return log.append([105,110,118,111,99,97,116,105,111,110,115,46,106,115,111,110,108],data);
+}
+fn trace(s:core.Step,o:Stored,prev:core.Book,config:core.Settings) -> (result:Ingestion)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let bad:Ingestion = Ingestion { observation_id:[],disposition:[],claim_id:[],escalation:[],invocations:[] };
+    let yes:Outcome = outcome([89,69,83],100,[98,111,117,110,100,101,100,32,114,101,102,101,114,101,110,99,101,32,119,111,114,116,104,105,110,101,115,115,32,114,117,108,101]);
+    let no:Outcome = outcome([78,79],100,[110,111,105,115,101,32,111,114,32,101,109,112,116,121,32,111,98,115,101,114,118,97,116,105,111,110]);
+    let first:Call = invocation([119,111,114,116,104,105,110,101,115,115],o.digest,select(s.calls > 1,yes,no));
+    let missing:Outcome = outcome([85,78,75,78,79,87,78],40,[97,108,105,97,115,32,105,115,32,97,109,98,105,103,117,111,117,115,32,111,114,32,117,110,97,118,97,105,108,97,98,108,101]);
+    let hit:Outcome = outcome(s.subject,100,[117,110,105,113,117,101,32,99,97,110,111,110,105,99,97,108,32,97,108,105,97,115,32,109,97,116,99,104]);
+    let fault:Outcome = Outcome { decision:s.subject,confidence:90,evidence:[70,65,73,76],rationale:[105,110,116,101,110,116,105,111,110,97,108,108,121,32,102,97,117,108,116,121,32,112,114,111,118,105,100,101,114,32,115,101,108,101,99,116,101,100,32,97,32,119,114,111,110,103,32,99,97,110,111,110,105,99,97,108,32,101,110,116,105,116,121],input_units:0,output_units:0 };
+    let resolved:Outcome = select(config.faulty_alias.len > 0 && core.normalize(config.faulty_alias,true) == core.normalize(o.subject_alias,true),fault,hit);
+    let second:Call = invocation([101,110,116,105,116,121,45,114,101,115,111,108,117,116,105,111,110],o.digest,select(s.subject.len == 0,missing,resolved));
+    let third:Call = invocation([114,101,108,97,116,105,111,110,115,104,105,112],o.digest,relation(s.relation));
+    let calls:[Call;3] = [first,second,third];
+    iterate i up_to 3 carrying ok:bool = true {
+        if i < s.calls {
+            if !write_call(calls[i]) { return bad; }
+        }
+        next ok = ok;
+    }
+    let row:Ingestion = Ingestion { observation_id:o.identity,disposition:s.disposition,claim_id:s.claim_id,escalation:[],invocations:calls[0..s.calls] };
+    if s.reason.len == 0 { return row; }
+    let none:[byte; up_to 256] = [];
+    iterate j up_to 64 carrying exposed:[[byte; up_to 256];64] = [none;64] {
+        next exposed = replace(exposed,j,prev.rows[j].identity);
+    }
+    let id:[byte; up_to 256] = escalate(s.reason,calls[s.calls-1].outcome,exposed[0..prev.count],0,s.confidence);
+    if id.len == 0 { return bad; }
+    return Ingestion { ..row,escalation:id };
+}
+fn write_claim(c:core.Claim) -> (result:bool)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let data:[[byte; up_to 4096]; up_to 1024] = structured_encode(c);
+    return log.append([99,108,97,105,109,115,46,106,115,111,110,108],data);
+}
+fn persist(prev:core.Book,s:core.Step,o:core.Observation,config:core.Settings) -> (result:Ingestion)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let bad:Ingestion = Ingestion { observation_id:[],disposition:[],claim_id:[],escalation:[],invocations:[] };
+    let stored:Stored = record_for(o);
+    let raw:[[byte; up_to 4096]; up_to 1024] = structured_encode(stored);
+    if !log.append([111,98,115,101,114,118,97,116,105,111,110,115,46,106,115,111,110,108],raw) { return bad; }
+    let record_value:Ingestion = trace(s,stored,prev,config);
+    if record_value.observation_id.len == 0 { return bad; }
+    // Emit changed records in version order, including superseded predecessors.
+    iterate i up_to 64 carrying wrote:u64 = 0 {
+        if i < s.book.count {
+            let c:core.Claim = s.book.rows[i];
+            if c.claim_version > prev.version && c.claim_version < s.book.version {
+                if !write_claim(c) { return bad; }
+            }
+        }
+        next wrote = wrote;
+    }
+    if s.book.version > prev.version {
+        iterate j up_to 64 carrying found:bool = false {
+            if j < s.book.count && s.book.rows[j].claim_version == s.book.version {
+                if !write_claim(s.book.rows[j]) { return bad; }
+            }
+            next found = found;
+        }
+    }
+    let data:[[byte; up_to 4096]; up_to 1024] = structured_encode(record_value);
+    if !log.append([105,110,103,101,115,116,105,111,110,115,46,106,115,111,110,108],data) { return bad; }
+    return record_value;
+}

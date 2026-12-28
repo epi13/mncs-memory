@@ -7,3 +7,6 @@ __pycache__/
 state/
 .mncs/cache/
 .mncs/doctor/
+/.worktrees/
+/.mncs/project-check.json
+/applications/.mncs/

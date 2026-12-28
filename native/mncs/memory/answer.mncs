@@ -1,0 +1,238 @@
+mncs 0.19;
+module memory.answer;
+use memory.core as core;
+use mncs.memory.lifecycle.v1 as life;
+use mncs.memory.recall.v1 as rank;
+use mncs.memory.capsule.v1 as policy;
+use mncs.std.byte_writer.v1 as w;
+
+fn contains(text:[byte; up_to 1024],key:[byte; up_to 1024]) -> (result:bool) {
+    if key.len == 0 { return true; }
+    iterate i over text carrying found:bool = false {
+        if i+key.len > text.len { return false; }
+        if text[i..i+key.len] == key { return true; }
+        next found = found;
+    }
+    return false;
+}
+fn word(text:[byte; up_to 1024],key:[byte; up_to 1024]) -> (result:bool) {
+    iterate i over text carrying start:u64 = 0 {
+        if i == start && i+key.len <= text.len {
+            if text[i..i+key.len] == key {
+                if i+key.len == text.len { return true; }
+                if text[i+key.len] == 32 { return true; }
+            }
+        }
+        next start = select(text[i] == 32,i+1,start);
+    }
+    return false;
+}
+record Tokens { start:u64, hits:i64 }
+fn overlap(a:[byte; up_to 1024],b:[byte; up_to 1024]) -> (result:i64) {
+    iterate i over a carrying scan:Tokens = Tokens { start:0,hits:0 } {
+        next scan = inspect_word(scan,a,b,i);
+    }
+    return scan.hits;
+}
+fn inspect_word(p:Tokens,a:[byte; up_to 1024],b:[byte; up_to 1024],i:u64) -> (result:Tokens) {
+    if a[i] != 32 && i+1 != a.len { return p; }
+    let end:u64 = select(a[i] == 32,i,i+1);
+    let token:[byte; up_to 1024] = a[p.start..end];
+    if token.len <= 1 { return Tokens { ..p,start:i+1 }; }
+    let hit:bool = word(b,token) && !word(a[0..p.start],token);
+    return Tokens { start:i+1,hits:p.hits+select(hit,1,0) };
+}
+fn add(out:ByteWriter,s:[byte; up_to 1024]) -> (result:ByteWriter) {
+    return w.append(w.put(out,32),s);
+}
+fn less(a:[byte; up_to 256],b:[byte; up_to 256]) -> (result:bool) {
+    iterate i over a carrying result_flag:bool = false {
+        if i >= b.len { return false; }
+        if a[i] != b[i] { return a[i] < b[i]; }
+        next result_flag = false;
+    }
+    return a.len < b.len;
+}
+record RankItem { index:u64, score:i64, key:[byte; up_to 256] }
+record Order { items:[RankItem;64], count:u64 }
+fn initial() -> (result:Order) {
+    let none:RankItem = RankItem { index:0,score:0,key:[] };
+    return Order { items:[none;64],count:0 };
+}
+fn insert(order:Order,item:RankItem) -> (result:Order) {
+    iterate i up_to 64 carrying offset:u64 = 0 {
+        let other:RankItem = order.items[i];
+        let earlier:bool = other.score > item.score || (other.score == item.score && less(other.key,item.key));
+        next offset = offset + select(i < order.count && earlier,1,0);
+    }
+    iterate j up_to 64 carrying rows:[RankItem;64] = order.items {
+        next rows = replace(rows,j,select(j > offset && j <= order.count,order.items[select(j > 0,j -% 1,0)],order.items[j]));
+    }
+    return Order { items:replace(rows,offset,item),count:order.count+1 };
+}
+fn relevance_check(c:core.Claim,q:core.Request) -> (result:bool) {
+    let fresh:i64 = life.freshness(q.as_of,c.timestamps.valid_from,q.freshness_required,q.freshness_required > 0);
+    return q.intent != [82,65,87,95,69,80,73,83,79,68,69,83] && q.required_topics.len > 0 && !core.has(q.required_topics,c.topic) &&
+        life.candidate_ok(c.state,c.confidence,q.minimum_confidence,q.include_uncertainty,
+        q.subject.len == 0 || q.subject == c.subject,q.topic.len == 0 || q.topic == c.topic,
+        core.has(q.forbidden_topics,c.topic),fresh > 0);
+}
+fn lexical(c:core.Claim,q:core.Request,goal:[byte; up_to 1024]) -> (result:i64) {
+    let text:[byte; up_to 1024] = core.normalize(w.finish(add(w.append(w.open(),q.topic),c.value)),true);
+    return overlap(text,goal);
+}
+fn accept(order:Order,c:core.Claim,i:u64,q:core.Request,goal:[byte; up_to 1024]) -> (result:Order) {
+    let fresh:i64 = life.freshness(q.as_of,c.timestamps.valid_from,q.freshness_required,q.freshness_required > 0);
+    if !life.candidate_ok(c.state,c.confidence,q.minimum_confidence,q.include_uncertainty,
+        q.subject.len == 0 || q.subject == c.subject,q.topic.len == 0 || q.topic == c.topic,
+        core.has(q.forbidden_topics,c.topic),fresh > 0) { return order; }
+    let hits:i64 = lexical(c,q,goal);
+    if q.required_topics.len > 0 && !core.has(q.required_topics,c.topic) && hits == 0 { return order; }
+    let score:i64 = rank.score(hits+select(q.topic.len > 0 && q.topic == c.topic,1,0),1,c.confidence,fresh);
+    return insert(order,RankItem { index:i,score:score,key:c.identity });
+}
+fn goal_text(q:core.Request) -> (result:[byte; up_to 1024]) {
+    iterate j over q.required_topics carrying text:ByteWriter = w.append(w.open(),q.goal) {
+        next text = add(text,q.required_topics[j]);
+    }
+    return core.normalize(w.finish(add(text,q.topic)),true);
+}
+fn ranked(b:core.Book,q:core.Request) -> (result:Order) {
+    let goal:[byte; up_to 1024] = goal_text(q);
+    iterate i up_to 64 carrying order:Order = initial() {
+        if i >= b.count { return order; }
+        next order = accept(order,b.rows[i],i,q,goal);
+    }
+    return order;
+}
+record SelectionInfo { flags:[i64;64], conflict:bool, units:i64 }
+fn analyze(b:core.Book,q:core.Request,order:Order) -> (result:SelectionInfo) {
+    iterate i up_to 64 carrying info:SelectionInfo = SelectionInfo { flags:[0;64],conflict:false,units:0 } {
+        if i >= order.count { return info; }
+        let c:core.Claim = b.rows[order.items[i].index];
+        let required:bool = core.has(q.required_topics,c.topic);
+        iterate j up_to 64 carrying prior:u64 = 0 {
+            let other:core.Claim = b.rows[order.items[j].index];
+            let same:bool = j < i && other.topic == c.topic;
+            let conflict:bool = same && other.subject == c.subject && other.value != c.value;
+            next prior = prior | select(same,1,0) | select(conflict,2,0);
+        }
+        let size:i64 = (c.subject.len+c.topic.len+c.value.len+3) as i64;
+        next info = SelectionInfo { flags:replace(info.flags,i,select(required && prior == 0,1,0)),
+            conflict:info.conflict || prior >= 2,units:info.units+select(required,size,0) };
+    }
+    return info;
+}
+record Provenance { supporting_claims:[[byte; up_to 256]; up_to 64], observation_identities:[[byte; up_to 256]; up_to 1] }
+record Item { subject:[byte; up_to 256],topic:[byte; up_to 256],value:[byte; up_to 256],confidence:i64,derived_from:[[byte; up_to 256]; up_to 1],processor:core.Processor,provenance:Provenance }
+record Escalation { kind:[byte; up_to 256],reason:[byte; up_to 256] }
+record Answer {
+    status:[byte; up_to 256], answer:[byte; up_to 1024], items:[Item; up_to 64], units:u64, candidates_exposed:u64,
+    uncertainty:[[byte; up_to 256]; up_to 2], escalation:Escalation, provenance_included:bool,
+    conflict_included:bool, raw_episodes_included:bool
+}
+fn item(c:core.Claim,proof:bool) -> (result:Item) {
+    let none:[byte; up_to 256] = [];
+    iterate i over c.relationships carrying links:[[byte; up_to 256];64] = [none;64] {
+        next links = replace(links,i,c.relationships[i].target);
+    }
+    let support:bool = proof && (c.disposition == [82,101,102,105,110,101,109,101,110,116] || c.disposition == [68,117,112,108,105,99,97,116,101]);
+    let p:Provenance = Provenance { supporting_claims:links[0..select(support,c.relationships.len,0)],
+        observation_identities:c.derived_from[0..select(proof,c.derived_from.len,0)] };
+    return Item { subject:c.subject,topic:c.topic,value:c.value,confidence:c.confidence,
+        derived_from:c.derived_from,processor:c.processor,provenance:p };
+}
+record Selected { items:[Item;64], count:u64, text:ByteWriter, confidence:i64, fresh:i64 }
+fn render(out:ByteWriter,topic:[byte; up_to 256],value:[byte; up_to 256]) -> (result:ByteWriter) {
+    let prefix:ByteWriter = select(out.len == 0,out,w.put(out,59));
+    return w.append(w.put(w.append(prefix,topic),61),value);
+}
+fn take(acc:Selected,c:core.Claim,q:core.Request,chosen:bool) -> (result:Selected) {
+    if !chosen { return acc; }
+    let f:i64 = life.freshness(q.as_of,c.timestamps.valid_from,q.freshness_required,q.freshness_required > 0);
+    return Selected { items:replace(acc.items,acc.count,item(c,q.include_provenance || q.provenance_requested)),
+        count:acc.count+1,text:render(acc.text,c.topic,c.value),confidence:select(c.confidence < acc.confidence,c.confidence,acc.confidence),
+        fresh:select(f < acc.fresh,f,acc.fresh) };
+}
+fn status(code:i64) -> (result:[byte; up_to 256]) {
+    if code == 0 { return [80,65,83,83]; }
+    if code == 2 { return [70,65,73,76]; }
+    return [85,78,75,78,79,87,78];
+}
+fn uncertainty(n:i64) -> (result:[byte; up_to 256]) {
+    if n == 1 { return [117,110,114,101,115,111,108,118,101,100,45,99,111,110,102,108,105,99,116]; }
+    if n == 2 { return [110,111,45,101,108,105,103,105,98,108,101,45,99,108,97,105,109,115]; }
+    if n == 3 { return [114,101,113,117,105,114,101,100,45,105,110,102,111,114,109,97,116,105,111,110,45,111,118,101,114,45,98,117,100,103,101,116]; }
+    if n == 4 { return [100,101,108,105,98,101,114,97,116,101,45,99,111,110,102,108,105,99,116,45,105,110,115,112,101,99,116,105,111,110]; }
+    if n == 5 { return [117,110,107,110,111,119,110,45,115,116,97,116,101]; }
+    return [];
+}
+fn fit(code:i64,out:ByteWriter,max:i64,inspect:bool) -> (result:[byte; up_to 1024]) {
+    let n:i64 = policy.fit_marker(code,out.len as i64,max,inspect);
+    if n == 0 && out.ok { return w.finish(out); }
+    let mark:[byte; up_to 256] = status(n);
+    if max < mark.len as i64 { return mark[0..max as u64]; }
+    return mark;
+}
+fn no_escalation() -> (result:Escalation) { return Escalation { kind:[110,111,110,101],reason:[114,101,115,111,108,118,101,100,32,97,116,32,99,117,114,114,101,110,116,32,108,97,121,101,114] }; }
+fn reasons(a:i64,b:i64) -> (result:[[byte; up_to 256]; up_to 2]) {
+    if a == 0 && b == 0 { return []; }
+    if a == 0 { return [uncertainty(b)]; }
+    if b == 0 || a == b { return [uncertainty(a)]; }
+    return [uncertainty(a),uncertainty(b)];
+}
+fn valid(q:core.Request) -> (result:bool) {
+    let name:[byte; up_to 256] = q.intent;
+    return q.as_of >= 0 && q.max_units >= 0 && q.max_supporting_claims >= 0 &&
+        (name == [87,72,65,84,95,83,72,79,85,76,68,95,73,95,75,78,79,87,95,66,69,70,79,82,69] || name == [87,72,65,84,95,73,83,95,75,78,79,87,78,95,65,66,79,85,84] || name == [87,72,65,84,95,67,72,65,78,71,69,68] ||
+         name == [87,72,65,84,95,67,79,78,70,76,73,67,84,83,95,87,73,84,72] || name == [87,72,65,84,95,83,85,80,80,79,82,84,83] || name == [82,65,87,95,69,80,73,83,79,68,69,83] || name == [85,78,67,69,82,84,65,73,78,84,89]);
+}
+fn query(b:core.Book,q:core.Request) -> (result:Answer) {
+    let order:Order = ranked(b,q);
+    let info:SelectionInfo = analyze(b,q,order);
+    let hide:bool = info.conflict && !q.include_conflicts;
+    let inspect:bool = info.conflict && q.include_conflicts;
+    let mask:rank.SelectOut = rank.select_claims(order.count as i64,info.flags,q.max_supporting_claims);
+    let empty_item:Item = item(core.blank(),false);
+    let seed:Selected = Selected { items:[empty_item;64],count:0,text:w.open(),confidence:100,fresh:100 };
+    iterate i up_to 64 carrying s:Selected = seed {
+        next s = take(s,b.rows[order.items[i].index],q,!hide && i < order.count && mask.mask[i] == 1);
+    }
+    iterate j over q.required_topics carrying preserved:bool = true {
+        iterate z up_to 64 carrying match_topic:bool = false {
+            next match_topic = match_topic || (z < s.count && s.items[z].topic == q.required_topics[j]);
+        }
+        next preserved = preserved && match_topic;
+    }
+    let eligible:bool = s.count > 0 && preserved;
+    let gate:i64 = policy.gate(s.confidence,q.minimum_confidence,s.fresh,q.freshness_required);
+    let budget:i64 = policy.decide_budget(s.text.len as i64,q.max_units,s.count as i64);
+    let verdict:policy.StatusOut = policy.resolve_status(select(eligible,gate,1),budget,
+        info.units <= q.max_units && s.text.ok,inspect,false,q.include_uncertainty);
+    let answer:[byte; up_to 1024] = fit(verdict.status,s.text,q.max_units,inspect && s.text.ok);
+    let why:i64 = select(hide,1,select(inspect,4,select(eligible,0,select(order.count == 0,2,5))));
+    let esc:Escalation = Escalation { kind:[103,101,110,101,114,97,108,45,114,101,97,115,111,110,101,114],reason:[85,78,75,78,79,87,78,59,32,99,97,108,108,101,114,32,109,117,115,116,32,100,101,99,105,100,101,32,119,104,101,116,104,101,114,32,116,111,32,101,115,99,97,108,97,116,101] };
+    return Answer { status:status(verdict.status),answer:answer,items:s.items[0..s.count],units:answer.len,
+        candidates_exposed:order.count,uncertainty:reasons(why,verdict.uncertainty),escalation:select(hide,esc,no_escalation()),
+        provenance_included:q.include_provenance || q.provenance_requested,conflict_included:inspect,raw_episodes_included:false };
+}
+record History { text:ByteWriter,count:u64,irrelevant:u64 }
+fn history(rows:[core.Observation; up_to 64],q:core.Request,expected:[[byte; up_to 256]; up_to 16]) -> (result:History) {
+    iterate i over rows carrying h:History = History { text:w.open(),count:0,irrelevant:0 } {
+        next h = history_row(h,rows[i],q,expected);
+    }
+    return h;
+}
+fn history_row(h:History,o:core.Observation,q:core.Request,expected:[[byte; up_to 256]; up_to 16]) -> (result:History) {
+    if q.subject.len > 0 && q.subject != o.subject_alias && !contains(o.text,q.subject) { return h; }
+    if q.topic.len > 0 && q.topic != o.topic { return h; }
+    let prefix:ByteWriter = select(h.count == 0,h.text,w.put(h.text,10));
+    return History { text:w.append(prefix,o.text),count:h.count+1,irrelevant:h.irrelevant+select(core.has(expected,o.topic),0,1) };
+}
+fn raw(h:History,q:core.Request) -> (result:Answer) {
+    let ok:bool = h.text.ok && policy.decide_budget(h.text.len as i64,q.max_units,h.count as i64) == 0;
+    let code:i64 = select(ok,0,1);
+    let answer:[byte; up_to 1024] = fit(code,h.text,q.max_units,false);
+    return Answer { status:status(code),answer:answer,items:[],units:answer.len,candidates_exposed:h.count,
+        uncertainty:reasons(select(ok,0,3),0),escalation:no_escalation(),provenance_included:false,conflict_included:false,raw_episodes_included:true };
+}

@@ -1,0 +1,252 @@
+#!/usr/bin/env -S mncs-gen10 run-launcher
+{
+  "schema_version": "mncs.launcher/1",
+  "descriptor": "../applications/launcher.json",
+  "step_budget": 2000000,
+  "inspect_arguments": 1,
+  "routes": {
+    "command": {
+      "program": "@self",
+      "prefix": [
+        "run-app",
+        {
+          "relative": "../applications/dispatch.json"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--step-budget",
+        "128000000",
+        "--grant-process",
+        {
+          "relative": "unset",
+          "override_env": "MNCS_COMPILER_GRANT"
+        },
+        "--grant-fs",
+        "base=.",
+        "--",
+        {
+          "relative": "../../mncs-language/target/release/mncs",
+          "override_env": "MNCS_BIN"
+        },
+        {
+          "relative": "../applications/command.json"
+        },
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        {
+          "relative": "../applications/empty.json"
+        }
+      ],
+      "skip": 0
+    },
+    "benchmark": {
+      "program": "@self",
+      "prefix": [
+        "run-app",
+        {
+          "relative": "../applications/benchmark.json"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--step-budget",
+        "128000000",
+        "--grant-structured",
+        "records",
+        "--"
+      ],
+      "skip": 1
+    },
+    "check": {
+      "program": "@self",
+      "prefix": [
+        "run-app",
+        {
+          "relative": "../applications/check.json"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--step-budget",
+        "128000000",
+        "--library",
+        {
+          "relative": "../../mncs-actions",
+          "root_env": "MNCS_ACTIONS_ROOT",
+          "suffix": "native"
+        },
+        "--grant-structured",
+        "records",
+        "--grant-process",
+        {
+          "relative": "unset",
+          "override_env": "MNCS_COMPILER_GRANT"
+        },
+        "--",
+        {
+          "relative": "../../mncs-language/target/release/mncs",
+          "override_env": "MNCS_BIN"
+        },
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        }
+      ],
+      "skip": 1
+    },
+    "test-codes": {
+      "program": "@self",
+      "prefix": [
+        "test",
+        {
+          "relative": "../native/mncs/memory/codes.mncs"
+        },
+        "--library",
+        {
+          "relative": "../native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--format",
+        "text"
+      ],
+      "skip": 1
+    },
+    "test-capsule": {
+      "program": "@self",
+      "prefix": [
+        "test",
+        {
+          "relative": "../native/mncs/memory/capsule.mncs"
+        },
+        "--library",
+        {
+          "relative": "../native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--format",
+        "text"
+      ],
+      "skip": 1
+    },
+    "test-recall": {
+      "program": "@self",
+      "prefix": [
+        "test",
+        {
+          "relative": "../native/mncs/memory/recall.mncs"
+        },
+        "--library",
+        {
+          "relative": "../native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--format",
+        "text"
+      ],
+      "skip": 1
+    },
+    "test-lifecycle": {
+      "program": "@self",
+      "prefix": [
+        "test",
+        {
+          "relative": "../native/mncs/memory/lifecycle.mncs"
+        },
+        "--library",
+        {
+          "relative": "../native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-test",
+          "root_env": "MNCS_TEST_ROOT",
+          "suffix": "native"
+        },
+        "--library",
+        {
+          "relative": "../../mncs-stdlib",
+          "root_env": "MNCS_STDLIB_ROOT",
+          "suffix": "library"
+        },
+        "--format",
+        "text"
+      ],
+      "skip": 1
+    }
+  }
+}

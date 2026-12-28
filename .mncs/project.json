@@ -29,10 +29,10 @@
     "obligation": "self",
     "command": {
      "argv": [
-      "python3",
-      "-m",
-      "pytest",
-      "tests/test_memory.py"
+      "bin/mncs-memory",
+      "check",
+      "--output",
+      ".mncs/project-check.json"
      ],
      "timeout_seconds": 600
     }
@@ -59,12 +59,6 @@
     "class": "reference",
     "authority": "mncs-memory",
     "note": "Frozen run records (replay/benchmark/backend-matrix); no in-repo generator."
-   },
-   {
-    "path": "reference/",
-    "class": "historical",
-    "authority": "mncs-memory",
-    "note": "Historical Rust oracle, explicitly non-canonical (README)."
    }
   ]
  }

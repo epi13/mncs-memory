@@ -1,0 +1,157 @@
+mncs 0.19;
+module memory.benchmark;
+use mncs.std.byte_writer.v1 as w;
+use memory.answer as qa;
+use memory.core as core;
+use mncs.std.application.v1 as app;
+use mncs.test.identity_pages as ids;
+record PagedApplicationExit { stdout:[[byte; up_to 4096]; up_to 1024], stderr:[byte; up_to 1024], exit_code:i64 }
+fn bad(s:[byte; up_to 1024]) -> (result:PagedApplicationExit) { return PagedApplicationExit { stdout:[],stderr:s,exit_code:1 }; }
+fn load(path:[byte; up_to 1024]) -> (result:core.Corpus)
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let data:core.Corpus = structured_project(path,[109,110,99,115,45,109,101,109,111,114,121,46,99,111,114,112,117,115,47,48,46,49],[123,34,111,98,115,101,114,118,97,116,105,111,110,115,46,42,46,101,120,112,108,105,99,105,116,95,99,104,97,110,103,101,34,58,102,97,108,115,101,44,34,111,98,115,101,114,118,97,116,105,111,110,115,46,42,46,114,101,102,105,110,101,109,101,110,116,34,58,102,97,108,115,101,44,34,113,117,101,114,105,101,115,46,42,46,114,101,113,117,101,115,116,46,105,110,99,108,117,100,101,95,112,114,111,118,101,110,97,110,99,101,34,58,102,97,108,115,101,44,34,113,117,101,114,105,101,115,46,42,46,114,101,113,117,101,115,116,46,102,114,101,115,104,110,101,115,115,95,114,101,113,117,105,114,101,100,34,58,48,44,34,113,117,101,114,105,101,115,46,42,46,114,101,113,117,101,115,116,46,116,111,112,105,99,34,58,91,93,44,34,113,117,101,114,105,101,115,46,42,46,114,101,113,117,101,115,116,46,115,117,98,106,101,99,116,34,58,91,93,125]);
+    return data;
+}
+
+record Baseline { answer:[byte; up_to 1024],status:[byte; up_to 256],correct_against_frozen_oracle:bool,evaluated_as_answer:bool,
+    required_fact_recall_ppm:u64,irrelevant_fact_inclusion:u64,units:u64,candidates_exposed:u64 }
+record Measurement { required_fact_recall_ppm:u64,irrelevant_fact_inclusion:u64,correct_against_frozen_oracle:bool,capsule:qa.Answer }
+record Comparison { id:[byte; up_to 256],note:[byte; up_to 256],raw_context:Baseline,simple_retrieval:Baseline,mncs_memory:Measurement }
+record Aggregate {
+    memory_correct:u64, simple_retrieval_correct:u64, raw_answerable_by_context_scan:u64,
+    memory_required_fact_recall_ppm:u64,simple_required_fact_recall_ppm:u64,raw_required_fact_recall_ppm:u64,
+    memory_irrelevant_fact_inclusion:u64,simple_irrelevant_fact_inclusion:u64,
+    memory_units_total:u64,simple_units_total:u64,raw_units_total:u64,
+    memory_candidates_total:u64,simple_candidates_total:u64,raw_candidates_total:u64,
+    memory_escalation_cases:u64,memory_unknown_cases:u64,specialist_invocations:u64
+}
+fn recall(text:[byte; up_to 1024],expected:[[byte; up_to 256]; up_to 16]) -> (result:u64) {
+    if expected.len == 0 { return 1000000; }
+    iterate i over expected carrying count:u64 = 0 {
+        next count = count+select(qa.contains(text,expected[i]),1,0);
+    }
+    return count*1000000/expected.len;
+}
+fn offer(order:qa.Order,i:u64,o:core.Observation,goal:[byte; up_to 1024]) -> (result:qa.Order) {
+    if o.kind == [110,111,105,115,101] { return order; }
+    let text:ByteWriter = qa.add(qa.add(qa.add(w.append(w.open(),o.text),o.topic),o.value),o.subject_alias);
+    let score:i64 = qa.overlap(goal,core.normalize(w.finish(text),false));
+    if score == 0 { return order; }
+    return qa.insert(order,qa.RankItem { index:i,score:score,key:o.id });
+}
+fn simple(rows:[core.Observation; up_to 64],test_case:core.Scenario) -> (result:Baseline) {
+    let q:core.Request = test_case.request;
+    let goal:[byte; up_to 1024] = core.normalize(w.finish(qa.add(qa.add(w.append(w.open(),q.goal),q.topic),q.subject)),false);
+    iterate i over rows carrying order:qa.Order = qa.initial() {
+        next order = offer(order,i,rows[i],goal);
+    }
+    let n:u64 = select(order.count < 3,order.count,3);
+    iterate j up_to 3 carrying text:ByteWriter = w.open() {
+        let o:core.Observation = rows[order.items[j].index];
+        next text = select(j < n,qa.render(text,o.topic,o.value),text);
+    }
+    iterate k up_to 3 carrying irrelevant:u64 = 0 {
+        let topic:[byte; up_to 256] = rows[order.items[k].index].topic;
+        next irrelevant = irrelevant+select(k < n && !core.has(test_case.expected_topics,topic),1,0);
+    }
+    let answer:[byte; up_to 1024] = w.finish(text);
+    let status:[byte; up_to 256] = qa.status(select(n == 0,1,0));
+    let score:u64 = recall(answer,test_case.expected_values);
+    return Baseline { answer:answer,status:status,correct_against_frozen_oracle:status == test_case.expected_status && score == 1000000,
+        evaluated_as_answer:true,required_fact_recall_ppm:score,irrelevant_fact_inclusion:irrelevant,units:answer.len,candidates_exposed:n };
+}
+fn capsule(h:qa.History,b:core.Book,q:core.Request) -> (result:qa.Answer) {
+    if q.intent == [82,65,87,95,69,80,73,83,79,68,69,83] { return qa.raw(h,q); }
+    return qa.query(b,q);
+}
+fn compare(rows:[core.Observation; up_to 64],b:core.Book,t:core.Scenario) -> (result:Comparison) {
+    let h:qa.History = qa.history(rows,t.request,t.expected_topics);
+    let text:[byte; up_to 1024] = w.finish(h.text);
+    let raw_score:u64 = recall(text,t.expected_values);
+    let raw:Baseline = Baseline { answer:text,status:[85,78,75,78,79,87,78],correct_against_frozen_oracle:raw_score == 1000000 && (t.expected_status == [85,78,75,78,79,87,78] || t.expected_values.len == 0),
+        evaluated_as_answer:false,required_fact_recall_ppm:raw_score,irrelevant_fact_inclusion:h.irrelevant,units:text.len,candidates_exposed:h.count };
+    let a:qa.Answer = capsule(h,b,t.request);
+    iterate i over t.expected_topics carrying complete:bool = true {
+        iterate j over a.items carrying found:bool = false {
+            next found = found || a.items[j].topic == t.expected_topics[i];
+        }
+        next complete = complete && found;
+    }
+    iterate k over a.items carrying irrelevant:u64 = 0 {
+        next irrelevant = irrelevant+select(core.has(t.expected_topics,a.items[k].topic),0,1);
+    }
+    let hit:u64 = recall(a.answer,t.expected_values);
+    let mem:Measurement = Measurement { required_fact_recall_ppm:hit,irrelevant_fact_inclusion:irrelevant,
+        correct_against_frozen_oracle:complete && hit == 1000000 && a.status == t.expected_status,capsule:a };
+    return Comparison { id:t.id,note:t.note,raw_context:raw,simple_retrieval:simple(rows,t),mncs_memory:mem };
+}
+fn total(prev:Aggregate,c:Comparison,extra:u64) -> (result:Aggregate) {
+    let a:Measurement = c.mncs_memory;
+    let s:Baseline = c.simple_retrieval;
+    let r:Baseline = c.raw_context;
+    return Aggregate {
+        memory_correct:prev.memory_correct+select(a.correct_against_frozen_oracle,1,0),
+        simple_retrieval_correct:prev.simple_retrieval_correct+select(s.correct_against_frozen_oracle,1,0),
+        raw_answerable_by_context_scan:prev.raw_answerable_by_context_scan+select(r.correct_against_frozen_oracle,1,0),
+        memory_required_fact_recall_ppm:prev.memory_required_fact_recall_ppm+a.required_fact_recall_ppm,
+        simple_required_fact_recall_ppm:prev.simple_required_fact_recall_ppm+s.required_fact_recall_ppm,
+        raw_required_fact_recall_ppm:prev.raw_required_fact_recall_ppm+r.required_fact_recall_ppm,
+        memory_irrelevant_fact_inclusion:prev.memory_irrelevant_fact_inclusion+a.irrelevant_fact_inclusion,
+        simple_irrelevant_fact_inclusion:prev.simple_irrelevant_fact_inclusion+s.irrelevant_fact_inclusion,
+        memory_units_total:prev.memory_units_total+a.capsule.units,simple_units_total:prev.simple_units_total+s.units,raw_units_total:prev.raw_units_total+r.units,
+        memory_candidates_total:prev.memory_candidates_total+a.capsule.candidates_exposed,simple_candidates_total:prev.simple_candidates_total+s.candidates_exposed,
+        raw_candidates_total:prev.raw_candidates_total+r.candidates_exposed,memory_escalation_cases:prev.memory_escalation_cases+select(a.capsule.escalation.kind != [110,111,110,101],1,0),
+        memory_unknown_cases:prev.memory_unknown_cases+select(a.capsule.status == [85,78,75,78,79,87,78],1,0),
+        specialist_invocations:prev.specialist_invocations+1+extra+select(a.capsule.raw_episodes_included,0,a.capsule.candidates_exposed)
+    };
+}
+record Built { book:core.Book,calls:u64 }
+record Report { summary:Aggregate,rows:ids.Stream }
+record Summary { schema_version:[byte; up_to 256],corpus:[byte; up_to 256],scenario_count:u64,aggregate:Aggregate,epistemic_note:[byte; up_to 256] }
+fn main(ctx:ApplicationContext) -> (result:PagedApplicationExit)
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if ctx.argv_count != 2 { return bad([98,101,110,99,104,109,97,114,107,32,45,45,99,111,114,112,117,115,32,70,73,76,69]); }
+    if ctx.argv[0] != [45,45,99,111,114,112,117,115] { return bad([101,120,112,101,99,116,101,100,32,45,45,99,111,114,112,117,115]); }
+    let data:core.Corpus = load(ctx.argv[1]);
+    let n:u64 = data.queries.len;
+    if n == 0 || data.observations.len == 0 { return bad([101,109,112,116,121,32,99,111,114,112,117,115]); }
+    iterate i over data.observations carrying built:Built = Built { book:core.empty(),calls:0 } {
+        let event:core.Step = core.ingest(built.book,data.observations[i],data.entities,core.normal());
+        if !event.book.ok { return bad([105,110,103,101,115,116,105,111,110,32,101,114,114,111,114]); }
+        next built = Built { book:event.book,calls:built.calls+event.calls };
+    }
+    let zero:Aggregate = Aggregate {
+        memory_correct:0,simple_retrieval_correct:0,raw_answerable_by_context_scan:0,
+        memory_required_fact_recall_ppm:0,simple_required_fact_recall_ppm:0,raw_required_fact_recall_ppm:0,
+        memory_irrelevant_fact_inclusion:0,simple_irrelevant_fact_inclusion:0,
+        memory_units_total:0,simple_units_total:0,raw_units_total:0,memory_candidates_total:0,simple_candidates_total:0,raw_candidates_total:0,
+        memory_escalation_cases:0,memory_unknown_cases:0,specialist_invocations:built.calls };
+    iterate j over data.queries carrying out:Report = Report { summary:zero,rows:ids.put(ids.empty(),[123,34,99,97,115,101,115,34,58,91]) } {
+        if !qa.valid(data.queries[j].request) { return bad([105,110,118,97,108,105,100,32,114,101,113,117,101,115,116]); }
+        let cmp:Comparison = compare(data.observations,built.book,data.queries[j]);
+        let encoded:[[byte; up_to 4096]; up_to 1024] = structured_encode(cmp);
+        let current:ids.Stream = select(j == 0,out.rows,ids.put(out.rows,[44]));
+        iterate z up_to 64 carrying extra:u64 = 0 {
+            next extra = extra+select(z < built.book.count && qa.relevance_check(built.book.rows[z],data.queries[j].request),1,0);
+        }
+        next out = Report { summary:total(out.summary,cmp,extra),rows:ids.append(current,encoded) };
+    }
+    let a:Aggregate = out.summary;
+    let avg:Aggregate = Aggregate { ..a,memory_required_fact_recall_ppm:a.memory_required_fact_recall_ppm/n,
+        simple_required_fact_recall_ppm:a.simple_required_fact_recall_ppm/n,raw_required_fact_recall_ppm:a.raw_required_fact_recall_ppm/n };
+    let doc:Summary = Summary { schema_version:[109,110,99,115,45,109,101,109,111,114,121,46,98,101,110,99,104,109,97,114,107,47,50],corpus:data.name,scenario_count:n,aggregate:avg,
+        epistemic_note:[70,114,111,122,101,110,32,98,111,117,110,100,101,100,32,115,121,110,116,104,101,116,105,99,32,99,111,114,112,117,115,46,32,82,101,99,97,108,108,32,105,115,32,105,110,32,112,97,114,116,115,32,112,101,114,32,109,105,108,108,105,111,110,46] };
+    let pages:[[byte; up_to 4096]; up_to 1024] = structured_encode(doc);
+    let first:[byte; up_to 4096] = pages[0];
+    let end:ids.Stream = ids.append(ids.put(ids.put(out.rows,[93,44]),first[1..first.len]),pages[1..pages.len]);
+    if !end.complete { return bad([114,101,112,111,114,116,32,99,97,112,97,99,105,116,121]); }
+    return PagedApplicationExit { stdout:end.parts[0..end.count],stderr:[],exit_code:0 };
+}

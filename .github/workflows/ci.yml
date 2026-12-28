@@ -1,0 +1,142 @@
+name: Native Memory
+on:
+  push:
+    branches: [main, 'native/phase1-memory-*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MNCS_NATIVE_APPLICATION_CACHE_DIR: ${{ github.workspace }}/compiler-cache
+      MNCS_ACTIONS_ROOT: ${{ github.workspace }}/mncs-actions
+      MNCS_TEST_ROOT: ${{ github.workspace }}/mncs-test
+      MNCS_STDLIB_ROOT: ${{ github.workspace }}/mncs-stdlib
+      MNCS_LIBRARY_PATH: ${{ github.workspace }}/mncs-stdlib/library
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: memory
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-test
+          ref: 312bb983067d60b160424fe5397e9a53b917dad5
+          path: mncs-test
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-stdlib
+          ref: 90eaa0c5a94355ab7f3ecaf46c0f93c79d62e4b0
+          path: mncs-stdlib
+          persist-credentials: false
+      # Last archived compiler workspace before the Language source split.
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-language
+          ref: f06513c35583ab74258b360ca4a903d9b487f14f
+          path: bootstrap
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-actions
+          ref: 39dffd8a7867f99106f08ffd49bd405ed834a8a0
+          path: mncs-actions
+          persist-credentials: false
+      - name: Bootstrap the pinned compiler
+        working-directory: bootstrap
+        run: |
+          cargo build --locked --release -p mncs-cli
+          ln -s mncs target/release/mncs-gen10
+          echo "$PWD/target/release" >> "$GITHUB_PATH"
+          echo "MNCS_BIN=$PWD/target/release/mncs" >> "$GITHUB_ENV"
+          echo "MNCS_COMPILER_GRANT=compiler=$PWD/target/release/mncs" >> "$GITHUB_ENV"
+      - name: Run native suites and aggregate the required Memory checks
+        working-directory: memory
+        run: |
+          bin/mncs-memory check --output .mncs/project-check.json --revision "$GITHUB_SHA"
+          jq -e --arg rev "$GITHUB_SHA" '.verdict == "PASS" and .aggregate.required_passed == 5 and .subject.revision == $rev' .mncs/project-check.json
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: project-tests
+          path: memory/.mncs/project-check.json
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Check persistence and replay against the original journals
+        working-directory: memory
+        shell: bash
+        run: |
+          bin/mncs-memory --entities tests/entities.json ingest --file tests/observations.json > ingestion.jsonl
+          jq -se 'length == 21 and .[1].disposition == "Duplicate"' ingestion.jsonl
+          echo '7674d681416e09003ff6eac6edaf6a4f1639b6fc19b69b4032e89ce9fe64d6d5  state/observations.jsonl' | sha256sum -c -
+          echo 'e021e9ddbd906f7fac74de55ca3df1269c539cb5395d35be74ac318ab6c0ef42  state/claims.jsonl' | sha256sum -c -
+          bin/mncs-memory verify | jq -e '.ok and .counts.claims == 18 and .counts.invocations == 60'
+          bin/mncs-memory query --file tests/query.json | jq -e '.answer == "ui.theme=light mode" and .items[0].confidence == 95'
+          bin/mncs-memory belief --subject entity:alice --topic ui.theme | jq -e 'length > 0'
+          cp state/claims.jsonl original
+          bin/mncs-memory --entities tests/entities.json replay --file tests/observations.json --processor-version faulty-entity-v1 --faulty-alias operator --faulty-target entity:bob | jq -e '.invalidated == 18 and .recomputed == 18'
+          cmp -n "$(wc -c < original)" original state/claims.jsonl
+          jq -se '[.[] | select(.observation_id == "observation:replay-alias")] | last | .entity_id == "entity:bob"' state/claims.jsonl
+          bin/mncs-memory verify | jq -e '.ok and .counts.observations == 42'
+          printf '{broken' >> state/claims.jsonl
+          if bin/mncs-memory verify; then exit 1; fi
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      MNCS_LIBRARY_PATH: ${{ github.workspace }}/mncs-stdlib/library
+      MNCS_ACTIONS_ROOT: ${{ github.workspace }}/mncs-actions
+      MNCS_TEST_ROOT: ${{ github.workspace }}/mncs-test
+      MNCS_STDLIB_ROOT: ${{ github.workspace }}/mncs-stdlib
+      MNCS_NATIVE_APPLICATION_CACHE_DIR: ${{ github.workspace }}/compiler-cache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: memory
+          persist-credentials: false
+      # The full Test tree contains a fixture named nul.json, reserved on Windows.
+      - name: Extract the pinned native Test runtime
+        shell: bash
+        run: |
+          git init mncs-test
+          git -C mncs-test fetch --depth=1 https://github.com/epi13/mncs-test.git 312bb983067d60b160424fe5397e9a53b917dad5
+          for tree in native native-applications schemas; do
+            git -C mncs-test archive --prefix="$tree/" "FETCH_HEAD:$tree" | tar -x -C mncs-test
+          done
+          git -C mncs-test show FETCH_HEAD:mncs-test.toml > mncs-test/mncs-test.toml
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-stdlib
+          ref: 90eaa0c5a94355ab7f3ecaf46c0f93c79d62e4b0
+          path: mncs-stdlib
+          persist-credentials: false
+      # Last archived compiler workspace before the Language source split.
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-language
+          ref: f06513c35583ab74258b360ca4a903d9b487f14f
+          path: bootstrap
+          persist-credentials: false
+      - name: Build Gen-10 for Windows
+        working-directory: bootstrap
+        run: cargo build --locked -p mncs-cli
+      - name: Exercise native suites and benchmark the corpus on Windows
+        working-directory: memory
+        run: |
+          $compiler = "../bootstrap/target/debug/mncs.exe"
+          foreach ($suite in "codes","recall","capsule","lifecycle") {
+            & $compiler run-launcher bin/mncs-memory "test-$suite"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $raw = & $compiler run-launcher bin/mncs-memory benchmark --corpus corpus/adversarial.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = $raw | Out-String | ConvertFrom-Json
+          if ($report.aggregate.memory_correct -ne 11 -or $report.aggregate.specialist_invocations -ne 91) { exit 1 }

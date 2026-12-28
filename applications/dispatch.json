@@ -1,0 +1,16 @@
+{
+  "schema_version": "mncs.native-application/1",
+  "application_identity": "mncs.memory.dispatch",
+  "source": "../native/mncs/memory/dispatch.mncs",
+  "module": "memory.dispatch",
+  "entry_function": "main",
+  "profile": "0.19",
+  "libraries": [
+    "../native"
+  ],
+  "environment_keys": [],
+  "required_capabilities": [
+    "compiler",
+    "base"
+  ]
+}

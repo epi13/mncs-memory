@@ -1,0 +1,256 @@
+mncs 0.19;
+module memory.command;
+use memory.core as core;
+use memory.answer as qa;
+use memory.journal as log;
+use memory.input as input;
+use memory.audit as audit;
+use mncs.test.identity_pages as ids;
+use mncs.std.byte_writer.v1 as w;
+use mncs.memory.lifecycle.v1 as life;
+
+record PagedApplicationExit { stdout:[[byte; up_to 4096]; up_to 1024], stderr:[byte; up_to 1024], exit_code:i64 }
+fn bad(s:[byte; up_to 1024]) -> (result:PagedApplicationExit) { return PagedApplicationExit { stdout:[],stderr:s,exit_code:1 }; }
+fn send(s:[[byte; up_to 4096]; up_to 1024]) -> (result:PagedApplicationExit) { return PagedApplicationExit { stdout:s,stderr:[],exit_code:0 }; }
+
+record StoredRef { observation_id:[byte; up_to 256], disposition:[byte; up_to 256] }
+record EscRef { identity:[byte; up_to 256],requested_by:[byte; up_to 256] }
+record CallRef { role:[byte; up_to 256],input_digest:[byte; up_to 256] }
+record Counts { observations:u64,claims:u64,ingestions:u64,escalations:u64,invocations:u64 }
+record Verification { ok:bool,counts:Counts }
+fn verify(b:core.Book) -> (result:Verification)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let empty:Counts = Counts { observations:0,claims:0,ingestions:0,escalations:0,invocations:0 };
+    let no:Verification = Verification { ok:false,counts:empty };
+    let obs:[[byte; up_to 4096]; up_to 1024] = log.records_for([111,98,115,101,114,118,97,116,105,111,110,115,46,106,115,111,110,108]);
+    let ing:[[byte; up_to 4096]; up_to 1024] = log.records_for([105,110,103,101,115,116,105,111,110,115,46,106,115,111,110,108]);
+    let esc:[[byte; up_to 4096]; up_to 1024] = log.records_for([101,115,99,97,108,97,116,105,111,110,115,46,106,115,111,110,108]);
+    let inv:[[byte; up_to 4096]; up_to 1024] = log.records_for([105,110,118,111,99,97,116,105,111,110,115,46,106,115,111,110,108]);
+    if obs.len == 0 || ing.len == 0 || esc.len == 0 || inv.len == 0 { return no; }
+    let a:[audit.Stored; up_to 64] = structured_decode(obs,[]);
+    let r:[StoredRef; up_to 64] = structured_decode(ing,[]);
+    let e:[EscRef; up_to 256] = structured_decode(esc,[]);
+    let v:[CallRef; up_to 1024] = structured_decode(inv,[]);
+    if a.len != r.len { return no; }
+    iterate i over a carrying ok:bool = true {
+        if a[i].identity != r[i].observation_id || a[i].identity != core.join([111,98,115,101,114,118,97,116,105,111,110,58],a[i].id) { return no; }
+        next ok = ok;
+    }
+    let counts:Counts = Counts { observations:a.len,claims:b.count,ingestions:r.len,escalations:e.len,invocations:v.len };
+    return Verification { ok:b.ok,counts:counts };
+}
+record Belief { status:[byte; up_to 256],value:[byte; up_to 256] }
+fn belief(b:core.Book,subject:[byte; up_to 1024],topic:[byte; up_to 1024]) -> (result:PagedApplicationExit)
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if subject.len == 0 || topic.len == 0 { return bad([109,105,115,115,105,110,103,32,115,117,98,106,101,99,116,32,111,114,32,116,111,112,105,99]); }
+    let none:[byte; up_to 256] = [];
+    iterate i up_to 64 carrying value:[byte; up_to 256] = none {
+        let c:core.Claim = b.rows[i];
+        let live:bool = i < b.count && c.subject == subject && c.topic == topic && (c.state == 0 || c.state == 4);
+        next value = select(live,c.value,value);
+    }
+    iterate j up_to 64 carrying count:i64 = 0 {
+        let row:core.Claim = b.rows[j];
+        let match_row:bool = j < b.count && row.subject == subject && row.topic == topic && (row.state == 0 || row.state == 4);
+        if match_row && row.value != value { return send([[123,34,115,116,97,116,117,115,34,58,34,85,78,75,78,79,87,78,34,44,34,118,97,108,117,101,34,58,110,117,108,108,125]]); }
+        next count = count+select(match_row,1,0);
+    }
+    if life.belief_gate(count,select(count > 0,1,0)) != 0 { return send([[123,34,115,116,97,116,117,115,34,58,34,85,78,75,78,79,87,78,34,44,34,118,97,108,117,101,34,58,110,117,108,108,125]]); }
+    let doc:[[byte; up_to 4096]; up_to 1024] = structured_encode(Belief { status:[80,65,83,83],value:value });
+    return send(doc);
+}
+fn respond(b:core.Book,pages:[[byte; up_to 4096]; up_to 1024]) -> (result:PagedApplicationExit)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    let q:core.Request = input.request(pages);
+    if !qa.valid(q) { return bad([105,110,118,97,108,105,100,32,114,101,113,117,101,115,116]); }
+    let material:[[byte; up_to 4096]; up_to 1024] = structured_encode(q);
+    let key:[byte; up_to 256] = ids.hex(sha256_pages(material));
+    if !audit.write_call(audit.invocation([114,111,117,116,101],key,audit.outcome(q.intent,100,[116,121,112,101,100,32,105,110,116,101,110,116,32,114,111,117,116,101]))) { return bad([114,111,117,116,101,32,97,117,100,105,116,32,102,97,105,108,117,114,101]); }
+    if q.intent == [82,65,87,95,69,80,73,83,79,68,69,83] {
+        let data:[[byte; up_to 4096]; up_to 1024] = log.records_for([111,98,115,101,114,118,97,116,105,111,110,115,46,106,115,111,110,108]);
+        let rows:[core.Observation; up_to 64] = structured_decode(data,[]);
+        let raw:[[byte; up_to 4096]; up_to 1024] = structured_encode(qa.raw(qa.history(rows,q,[]),q));
+        return send(raw);
+    }
+    let a:qa.Answer = qa.query(b,q);
+    let order:qa.Order = qa.ranked(b,q);
+    let goal:[byte; up_to 1024] = qa.goal_text(q);
+    iterate j up_to 64 carrying checked:bool = true {
+        if j < b.count && qa.relevance_check(b.rows[j],q) {
+            let hits:i64 = qa.lexical(b.rows[j],q,goal);
+            let count:ByteWriter = w.put_i64(w.open(),hits);
+            let pair_filter:[[byte; up_to 4096]; up_to 1024] = [key,b.rows[j].identity];
+            let filter_call:audit.Call = audit.invocation([114,101,108,101,118,97,110,99,101],ids.hex(sha256_pages(pair_filter)),audit.outcome(count.bytes[0..count.len],100,[100,101,116,101,114,109,105,110,105,115,116,105,99,32,108,101,120,105,99,97,108,32,102,101,97,116,117,114,101,32,101,120,116,114,97,99,116,105,111,110]));
+            if !audit.write_call(filter_call) { return bad([114,101,108,101,118,97,110,99,101,32,97,117,100,105,116,32,102,97,105,108,117,114,101]); }
+        }
+        next checked = checked;
+    }
+    let none:[byte; up_to 256] = [];
+    iterate i up_to 64 carrying exposed:[[byte; up_to 256];64] = [none;64] {
+        let scored:qa.RankItem = order.items[i];
+        if i < order.count {
+            let number:ByteWriter = w.put_i64(w.open(),scored.score);
+            let decision:[byte; up_to 256] = number.bytes[0..number.len];
+            let pair:[[byte; up_to 4096]; up_to 1024] = [key,scored.key];
+            let call:audit.Call = audit.invocation([114,101,108,101,118,97,110,99,101],ids.hex(sha256_pages(pair)),audit.outcome(decision,100,[108,101,120,105,99,97,108,32,97,110,100,32,112,111,108,105,99,121,32,114,97,110,107,105,110,103,32,115,99,111,114,101]));
+            if !audit.write_call(call) { return bad([114,97,110,107,32,97,117,100,105,116,32,102,97,105,108,117,114,101]); }
+        }
+        next exposed = replace(exposed,i,scored.key);
+    }
+    if a.escalation.kind != [110,111,110,101] {
+        let reason:audit.Outcome = audit.outcome([85,78,75,78,79,87,78],60,[113,117,101,114,121,32,97,114,98,105,116,114,97,116,105,111,110,32,114,101,113,117,105,114,101,115,32,117,110,114,101,115,111,108,118,101,100,32,99,111,110,116,101,120,116]);
+        let identity:[byte; up_to 256] = audit.escalate([113,117,101,114,121,45,97,114,98,105,116,114,97,116,105,111,110],reason,exposed[0..order.count],2,60);
+        if identity.len == 0 { return bad([101,115,99,97,108,97,116,105,111,110,32,97,117,100,105,116,32,102,97,105,108,117,114,101]); }
+    }
+    let reply:[[byte; up_to 4096]; up_to 1024] = structured_encode(a);
+    return send(reply);
+}
+
+record Replay { invalidated:u64,recomputed:u64,processor:[byte; up_to 256] }
+record Progress { book:core.Book,output:ids.Stream,computed:u64 }
+fn invalidate(b:core.Book,i:u64,version:[byte; up_to 256]) -> (result:core.Book)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if i >= b.count || b.rows[i].state == 7 || b.rows[i].processor.version == version { return b; }
+    let changed:core.Book = core.transition(b,i,7);
+    if !audit.write_claim(changed.rows[i]) { return core.Book { ..b,ok:false }; }
+    return changed;
+}
+fn defaults(o:core.Observation) -> (result:core.Observation) {
+    if o.evidence.len == 0 { return core.Observation { ..o,evidence:[68,73,82,69,67,84] }; }
+    return o;
+}
+fn ingest(b:core.Book,rows:[core.Observation; up_to 64],entities:[core.Entity; up_to 64],config:core.Settings,replay:bool) -> (result:PagedApplicationExit)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if rows.len == 0 { return bad([110,111,32,111,98,115,101,114,118,97,116,105,111,110,115]); }
+    iterate i over rows carrying check_book:core.Book = b {
+        let planned:core.Step = core.ingest(check_book,defaults(rows[i]),entities,config);
+        if !planned.book.ok { return bad([105,110,118,97,108,105,100,32,111,98,115,101,114,118,97,116,105,111,110,32,111,114,32,99,108,97,105,109,32,99,97,112,97,99,105,116,121]); }
+        next check_book = planned.book;
+    }
+    iterate j up_to 64 carrying start:core.Book = b {
+        if !start.ok { return bad([99,111,117,108,100,32,110,111,116,32,105,110,118,97,108,105,100,97,116,101,32,99,108,97,105,109,115]); }
+        next start = invalidate_if_needed(start,j,config.processor.version,replay);
+    }
+    if !start.ok { return bad([105,110,118,97,108,105,100,97,116,105,111,110,32,119,114,105,116,101,32,102,97,105,108,101,100]); }
+    let seed:Progress = Progress { book:start,output:ids.empty(),computed:0 };
+    iterate k over rows carrying p:Progress = seed {
+        let o:core.Observation = defaults(rows[k]);
+        let s:core.Step = core.ingest(p.book,o,entities,config);
+        if !s.book.ok { return bad([99,108,97,105,109,32,99,97,112,97,99,105,116,121]); }
+        let ingestion:audit.Ingestion = audit.persist(p.book,s,o,config);
+        if ingestion.observation_id.len == 0 { return bad([106,111,117,114,110,97,108,32,119,114,105,116,101,32,102,97,105,108,101,100]); }
+        let line:[[byte; up_to 4096]; up_to 1024] = structured_encode(ingestion);
+        next p = Progress { book:s.book,output:ids.append(p.output,line),computed:p.computed+select(s.claim_id.len > 0,1,0) };
+    }
+    if replay {
+        let summary:Replay = Replay { invalidated:(start.version-b.version) as u64,recomputed:p.computed,processor:config.processor.version };
+        let report:[[byte; up_to 4096]; up_to 1024] = structured_encode(summary);
+        return send(report);
+    }
+    if !p.output.complete { return bad([111,117,116,112,117,116,32,111,118,101,114,102,108,111,119]); }
+    return send(p.output.parts[0..p.output.count]);
+}
+fn invalidate_if_needed(b:core.Book,i:u64,version:[byte; up_to 256],replay:bool) -> (result:core.Book)
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if !replay { return b; }
+    return invalidate(b,i,version);
+}
+fn main(ctx:ApplicationContext) -> (result:PagedApplicationExit)
+    capability aliases
+    effect host_read authorized_by aliases
+    capability inbox
+    effect fs_list authorized_by inbox
+    effect fs_read authorized_by inbox
+
+    capability journal
+    effect fs_list authorized_by journal
+    effect fs_read authorized_by journal
+    effect fs_write authorized_by journal
+
+    capability records
+    effect structured_read authorized_by records
+    effect structured_write authorized_by records
+    effect sha256_digest authorized_by records
+{
+    if ctx.argv_count != 7 { return bad([101,120,112,101,99,116,101,100,32,77,101,109,111,114,121,32,99,111,109,109,97,110,100,32,97,114,103,117,109,101,110,116,115]); }
+    let action:[byte; up_to 1024] = ctx.argv[0];
+    let book:core.Book = log.claims();
+    if !book.ok { return bad([99,108,97,105,109,115,46,106,115,111,110,108,32,108,105,110,101,32,111,114,32,118,101,114,115,105,111,110,32,105,110,118,97,108,105,100]); }
+    let status:Verification = verify(book);
+    if !status.ok { return bad([105,110,118,97,108,105,100,32,106,111,117,114,110,97,108,32,111,114,32,105,110,99,111,109,112,108,101,116,101,32,108,105,110,101]); }
+    if action == [118,101,114,105,102,121] {
+        let receipt:[[byte; up_to 4096]; up_to 1024] = structured_encode(status);
+        return send(receipt);
+    }
+    if action == [98,101,108,105,101,102] { return belief(book,ctx.argv[2],ctx.argv[3]); }
+    let name:[byte; up_to 1024] = ctx.argv[1];
+    if name.len == 0 || name.len > 64 { return bad([105,110,118,97,108,105,100,32,105,110,112,117,116,32,110,97,109,101]); }
+    let zeros:[byte;64] = [0;64];
+    let key:[byte;64] = copy_span(zeros,0,name,0,name.len);
+    let pages:[[byte; up_to 4096]; up_to 1024] = input.read(key[0..name.len]);
+    if pages.len == 0 { return bad([105,110,112,117,116,32,109,105,115,115,105,110,103,32,111,114,32,111,118,101,114,32,108,105,109,105,116]); }
+    if action == [113,117,101,114,121] { return respond(book,pages); }
+    if action != [105,110,103,101,115,116] && action != [114,101,112,108,97,121] { return bad([117,110,107,110,111,119,110,32,99,111,109,109,97,110,100]); }
+    let rows:[core.Observation; up_to 64] = input.observations(pages);
+    let entities:[core.Entity; up_to 64] = input.entities();
+    if status.counts.observations+rows.len > 64 { return bad([111,98,115,101,114,118,97,116,105,111,110,32,119,105,110,100,111,119,32,101,120,104,97,117,115,116,101,100]); }
+    let v:[byte; up_to 1024] = ctx.argv[4];
+    let a:[byte; up_to 1024] = ctx.argv[5];
+    let t:[byte; up_to 1024] = ctx.argv[6];
+    if v.len == 0 || v.len > 256 || a.len > 256 || t.len > 256 { return bad([105,110,118,97,108,105,100,32,112,114,111,99,101,115,115,111,114,32,115,101,116,116,105,110,103,115]); }
+    let config:core.Settings = core.settings(short(v),short(a),short(t));
+    return ingest(book,rows,entities,config,action == [114,101,112,108,97,121]);
+}
+fn short(value:[byte; up_to 1024]) -> (result:[byte; up_to 256]) {
+    let pad:[byte;256] = [0;256];
+    let bytes:[byte;256] = copy_span(pad,0,value,0,value.len);
+    return bytes[0..value.len];
+}

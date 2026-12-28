@@ -1,0 +1,1 @@
+{"intent":"WHAT_IS_KNOWN_ABOUT","subject":"entity:alice","topic":"ui.theme","goal":"Alice current interface preference","as_of":25,"max_units":120,"minimum_confidence":85,"required_topics":["ui.theme"],"forbidden_topics":[],"provenance_requested":false,"freshness_required":null,"max_supporting_claims":2,"raw_episodes":false,"include_conflicts":false,"include_uncertainty":false}
