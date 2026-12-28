@@ -13,7 +13,7 @@ record PagedApplicationExit { stdout:[[byte; up_to 4096]; up_to 1024], stderr:[b
 fn bad(s:[byte; up_to 1024]) -> (result:PagedApplicationExit) { return PagedApplicationExit { stdout:[],stderr:s,exit_code:1 }; }
 fn send(s:[[byte; up_to 4096]; up_to 1024]) -> (result:PagedApplicationExit) { return PagedApplicationExit { stdout:s,stderr:[],exit_code:0 }; }
 
-record StoredRef { observation_id:[byte; up_to 256], disposition:[byte; up_to 256] }
+record StoredRef { observation_id:[byte; up_to 256], disposition:[byte; up_to 256], claim_id:[byte; up_to 256] }
 record EscRef { identity:[byte; up_to 256],requested_by:[byte; up_to 256] }
 record CallRef { role:[byte; up_to 256],input_digest:[byte; up_to 256] }
 record Counts { observations:u64,claims:u64,ingestions:u64,escalations:u64,invocations:u64 }
@@ -21,6 +21,12 @@ record Verification { ok:bool,counts:Counts }
 fn has_obs_id(a:[audit.Stored; up_to 64],target:[byte; up_to 256]) -> (result:bool) {
     iterate i over a carrying found:bool = false {
         next found = found || a[i].identity == target;
+    }
+    return found;
+}
+fn has_claim_id(all_claims:[core.Claim; up_to 256],target:[byte; up_to 256]) -> (result:bool) {
+    iterate i over all_claims carrying found:bool = false {
+        next found = found || all_claims[i].identity == target;
     }
     return found;
 }
@@ -73,6 +79,13 @@ fn verify(b:core.Book) -> (result:Verification)
             if !has_obs_id(a,all_claims[k].derived_from[0]) { return no; }
         }
         next all_links_ok = all_links_ok;
+    }
+    // Validate every ingestion receipt's non-empty claim_id correlates to a retained claim.
+    iterate m over r carrying receipts_ok:bool = true {
+        if r[m].claim_id.len > 0 {
+            if !has_claim_id(all_claims,r[m].claim_id) { return no; }
+        }
+        next receipts_ok = receipts_ok;
     }
     let counts:Counts = Counts { observations:a.len,claims:b.count,ingestions:r.len,escalations:e.len,invocations:v.len };
     return Verification { ok:b.ok,counts:counts };

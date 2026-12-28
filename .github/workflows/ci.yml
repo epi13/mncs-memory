@@ -99,7 +99,13 @@ jobs:
           python3 -c 'p="state/claims.jsonl"; orig=open(p).read(); s=orig.replace("\"observation:repeat-1\"","\"observation:dangling\"",1); assert s!=orig; open(p,"w").write(s)'
           if bin/mncs-memory verify; then exit 1; fi
           if bin/mncs-memory belief --subject entity:alice --topic ui.theme; then exit 1; fi
-          rm -f committed_claims.bak
+          # Receipt claim_id tampering (claim:128dd -> claim:928dd) rejected by verify & committed-prefix SHA-256
+          cp state/ingestions.jsonl committed_ing.bak
+          python3 -c 'p="state/ingestions.jsonl"; orig=open(p).read(); s=orig.replace("claim:128dd","claim:928dd",1); assert s!=orig; open(p,"w").write(s)'
+          if bin/mncs-memory verify; then exit 1; fi
+          if bin/mncs-memory belief --subject entity:alice --topic ui.theme; then exit 1; fi
+          cp committed_ing.bak state/ingestions.jsonl
+          rm -f committed_claims.bak committed_ing.bak
 
   windows:
     runs-on: windows-latest

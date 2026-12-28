@@ -261,6 +261,7 @@ record CommitManifest {
     inv_bytes:u64,
     obs_sha256:[byte; up_to 256],
     claims_sha256:[byte; up_to 256],
+    ing_sha256:[byte; up_to 256],
     processor_version:[byte; up_to 256]
 }
 record CommitState { present:bool, valid:bool, manifest:CommitManifest }
@@ -277,7 +278,7 @@ fn commit_schema() -> (result:[byte; up_to 64]) {
     return [109,110,99,115,46,109,101,109,111,114,121,46,99,111,109,109,105,116,47,49];
 }
 fn empty_manifest() -> (result:CommitManifest) {
-    return CommitManifest { schema_version:[],generation:0,obs_bytes:0,claims_bytes:0,ing_bytes:0,esc_bytes:0,inv_bytes:0,obs_sha256:[],claims_sha256:[],processor_version:[] };
+    return CommitManifest { schema_version:[],generation:0,obs_bytes:0,claims_bytes:0,ing_bytes:0,esc_bytes:0,inv_bytes:0,obs_sha256:[],claims_sha256:[],ing_sha256:[],processor_version:[] };
 }
 fn hash_prefix(name:[byte; up_to 64],limit:u64) -> (result:[byte; up_to 256])
     capability journal
@@ -314,14 +315,20 @@ fn load_commit() -> (result:CommitState)
     if m.schema_version != commit_schema() || m.generation == 0 {
         return CommitState { present:true,valid:false,manifest:m };
     }
-    let obs_sz:u64 = file_size([111,98,115,101,114,118,97,116,105,111,110,115,46,106,115,111,110,108]);
-    let clm_sz:u64 = file_size([99,108,97,105,109,115,46,106,115,111,110,108]);
-    if m.obs_bytes > obs_sz || m.claims_bytes > clm_sz {
+    let obs_n:[byte; up_to 64] = [111,98,115,101,114,118,97,116,105,111,110,115,46,106,115,111,110,108];
+    let clm_n:[byte; up_to 64] = [99,108,97,105,109,115,46,106,115,111,110,108];
+    let ing_n:[byte; up_to 64] = [105,110,103,101,115,116,105,111,110,115,46,106,115,111,110,108];
+    let obs_sz:u64 = file_size(obs_n);
+    let clm_sz:u64 = file_size(clm_n);
+    let ing_sz:u64 = file_size(ing_n);
+    if m.obs_bytes > obs_sz || m.claims_bytes > clm_sz || m.ing_bytes > ing_sz {
         return CommitState { present:true,valid:false,manifest:m };
     }
-    let oh:[byte; up_to 256] = hash_prefix([111,98,115,101,114,118,97,116,105,111,110,115,46,106,115,111,110,108],m.obs_bytes);
-    let ch:[byte; up_to 256] = hash_prefix([99,108,97,105,109,115,46,106,115,111,110,108],m.claims_bytes);
-    let hashes_ok:bool = oh == m.obs_sha256 && ch == m.claims_sha256;
+    let oh:[byte; up_to 256] = hash_prefix(obs_n,m.obs_bytes);
+    let ch:[byte; up_to 256] = hash_prefix(clm_n,m.claims_bytes);
+    let ih:[byte; up_to 256] = hash_prefix(ing_n,m.ing_bytes);
+    let ing_ok:bool = m.ing_sha256.len == 0 || ih == m.ing_sha256;
+    let hashes_ok:bool = oh == m.obs_sha256 && ch == m.claims_sha256 && ing_ok;
     return CommitState { present:true,valid:hashes_ok,manifest:m };
 }
 fn publish_commit(prev_gen:u64,processor_version:[byte; up_to 256]) -> (result:bool)
@@ -340,16 +347,18 @@ fn publish_commit(prev_gen:u64,processor_version:[byte; up_to 256]) -> (result:b
     let inv_n:[byte; up_to 64] = [105,110,118,111,99,97,116,105,111,110,115,46,106,115,111,110,108];
     let ob:u64 = file_size(obs_n);
     let cb:u64 = file_size(clm_n);
+    let ib:u64 = file_size(ing_n);
     let m:CommitManifest = CommitManifest {
         schema_version:commit_schema(),
         generation:prev_gen+1,
         obs_bytes:ob,
         claims_bytes:cb,
-        ing_bytes:file_size(ing_n),
+        ing_bytes:ib,
         esc_bytes:file_size(esc_n),
         inv_bytes:file_size(inv_n),
         obs_sha256:hash_prefix(obs_n,ob),
         claims_sha256:hash_prefix(clm_n,cb),
+        ing_sha256:hash_prefix(ing_n,ib),
         processor_version:processor_version
     };
     let doc:[[byte; up_to 4096]; up_to 1024] = structured_encode(m);
