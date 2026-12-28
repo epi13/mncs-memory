@@ -85,8 +85,21 @@ jobs:
           cmp -n "$(wc -c < original)" original state/claims.jsonl
           jq -se '[.[] | select(.observation_id == "observation:replay-alias")] | last | .entity_id == "entity:bob"' state/claims.jsonl
           bin/mncs-memory verify | jq -e '.ok and .counts.observations == 42'
+          # Cross-journal crash boundary: uncommitted tail fails verify, committed-prefix query/belief still serve verified state
+          cp state/claims.jsonl committed_claims.bak
           printf '{broken' >> state/claims.jsonl
           if bin/mncs-memory verify; then exit 1; fi
+          bin/mncs-memory belief --subject entity:alice --topic ui.theme | jq -e '.status == "PASS" and .value == "light mode"'
+          cp committed_claims.bak state/claims.jsonl
+          # Pre-held writer lock refuses concurrent writer and fails verify
+          printf 'other-writer' > state/memory.lock
+          if bin/mncs-memory verify; then exit 1; fi
+          rm -f state/memory.lock
+          # Dangling support link rejected even with matching line count
+          python3 -c 'p="state/claims.jsonl"; orig=open(p).read(); s=orig.replace("\"observation:repeat-1\"","\"observation:dangling\"",1); assert s!=orig; open(p,"w").write(s)'
+          if bin/mncs-memory verify; then exit 1; fi
+          if bin/mncs-memory belief --subject entity:alice --topic ui.theme; then exit 1; fi
+          rm -f committed_claims.bak
 
   windows:
     runs-on: windows-latest

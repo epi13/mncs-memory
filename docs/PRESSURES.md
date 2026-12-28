@@ -58,6 +58,16 @@ deterministic recall.
 
 - Old-toolchain (0.6-era) policy modules ported to the current
   language generation with identical decision matrices.
+- Cross-journal crash window closed with an atomic `mncs.memory.commit/1`
+  manifest (`commit.json`, binding exact journal byte lengths and SHA-256
+  digests via `fs_create_file`/`fs_sync_at`/`fs_rename_at`/`fs_sync_at`),
+  exclusive `O_CREAT | O_EXCL` writer lock (`memory.lock`), committed-prefix
+  isolation for `query`/`belief`, and full historical support-link validation
+  (`observation_id`, `source_observation_id`, `derived_from`) in `verify`.
+- Candidate `mncs-store` recovery/reclamation defects fixed at Store authority
+  (`935a770`); default Memory persistence remains append-only JSONL +
+  `commit.json` until `mncs-store` supports >1024-byte payloads and >16
+  bindings per native generation.
 - Wrapping score arithmetic preserved exactly (bounded features).
 - Strict `u64`/`i64` separation, binding-only indexing,
   single-assignment, and reserved words (`over`, `next`, `clean`-class
