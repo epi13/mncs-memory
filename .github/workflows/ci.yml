@@ -57,6 +57,11 @@ jobs:
           echo "$PWD/target/release" >> "$GITHUB_PATH"
           echo "MNCS_BIN=$PWD/target/release/mncs" >> "$GITHUB_ENV"
           echo "MNCS_COMPILER_GRANT=compiler=$PWD/target/release/mncs" >> "$GITHUB_ENV"
+      - name: Verify selection reads only active ranking slots
+        working-directory: memory
+        run: |
+          mncs-gen10 test tests/selection.mncs --library native --library native/mncs --library ../mncs-test/native --library ../mncs-stdlib/library --step-budget 128000000 --format json > selection.json
+          jq -e '.verdict=="PASS" and .summary.passed==2 and .selection.available_test_count==2 and .execution.fallback==false and .execution.host_subprocesses==0' selection.json
       - name: Run native suites and aggregate the required Memory checks
         working-directory: memory
         run: |

@@ -1,0 +1,40 @@
+mncs 0.19;
+module tests.selection;
+use memory.core as core;
+use memory.answer as answer;
+use mncs.test.suite;
+use mncs.test.assertions;
+
+fn request() -> (result: core.Request) {
+    return core.Request { intent:[], subject:[], topic:[], goal:[], as_of:0, freshness_required:0,
+        max_units:1000, minimum_confidence:0, required_topics:[[84]], forbidden_topics:[],
+        max_supporting_claims:0, include_provenance:false, provenance_requested:false,
+        include_conflicts:true, include_uncertainty:false };
+}
+
+fn sample(different:bool, spare:u64) -> (result: answer.SelectionInfo) {
+    let empty:core.Book = core.empty();
+    let seed:core.Claim = core.blank();
+    let first:core.Claim = core.Claim { ..seed, subject:[65], topic:[84], value:[49] };
+    let value:byte = select(different,50,49);
+    let second:core.Claim = core.Claim { ..first, value:[value] };
+    let book:core.Book = core.Book { ..empty, count:2,
+        rows:replace(replace(empty.rows,0,first),1,second) };
+    let unused:answer.RankItem = answer.RankItem { index:spare, score:0, key:[] };
+    let items:[answer.RankItem;64] = [unused;64];
+    let a:answer.RankItem = answer.RankItem { ..unused, index:0 };
+    let b:answer.RankItem = answer.RankItem { ..unused, index:1 };
+    let order:answer.Order = answer.Order { items:replace(replace(items,0,a),1,b), count:2 };
+    return answer.analyze(book,request(),order);
+}
+
+test inactive_slots_are_ignored() -> (result: TestResult) {
+    let r:answer.SelectionInfo = sample(true,64);
+    return from_assertion(equals_bool(true,r.conflict && r.flags[0] == 1 && r.flags[1] == 0
+        && r.flags[63] == 0 && r.units == 12,7401));
+}
+test duplicate_does_not_conflict() -> (result: TestResult) {
+    let r:answer.SelectionInfo = sample(false,0);
+    return from_assertion(equals_bool(true,!r.conflict && r.flags[0] == 1
+        && r.flags[1] == 0 && r.units == 12,7402));
+}

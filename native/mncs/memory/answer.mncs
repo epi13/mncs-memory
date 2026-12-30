@@ -106,17 +106,23 @@ fn ranked(b:core.Book,q:core.Request) -> (result:Order) {
     return order;
 }
 record SelectionInfo { flags:[i64;64], conflict:bool, units:i64 }
+// Only rows preceding i can contribute. Do not dereference spare slots.
+fn prior_matches(b:core.Book,order:Order,c:core.Claim,i:u64) -> (result:u64) {
+    iterate j up_to 64 carrying prior:u64 = 0 {
+        if j >= i { return prior; }
+        let other:core.Claim = b.rows[order.items[j].index];
+        let same:bool = other.topic == c.topic;
+        let conflict:bool = same && other.subject == c.subject && other.value != c.value;
+        next prior = prior | select(same,1,0) | select(conflict,2,0);
+    }
+    return prior;
+}
 fn analyze(b:core.Book,q:core.Request,order:Order) -> (result:SelectionInfo) {
     iterate i up_to 64 carrying info:SelectionInfo = SelectionInfo { flags:[0;64],conflict:false,units:0 } {
         if i >= order.count { return info; }
         let c:core.Claim = b.rows[order.items[i].index];
         let required:bool = core.has(q.required_topics,c.topic);
-        iterate j up_to 64 carrying prior:u64 = 0 {
-            let other:core.Claim = b.rows[order.items[j].index];
-            let same:bool = j < i && other.topic == c.topic;
-            let conflict:bool = same && other.subject == c.subject && other.value != c.value;
-            next prior = prior | select(same,1,0) | select(conflict,2,0);
-        }
+        let prior:u64 = prior_matches(b,order,c,i);
         let size:i64 = (c.subject.len+c.topic.len+c.value.len+3) as i64;
         next info = SelectionInfo { flags:replace(info.flags,i,select(required && prior == 0,1,0)),
             conflict:info.conflict || prior >= 2,units:info.units+select(required,size,0) };
